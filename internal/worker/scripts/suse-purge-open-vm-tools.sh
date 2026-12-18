@@ -1,14 +1,36 @@
 #!/bin/sh
 
 set -ex
+export LC_ALL=C
 
-# Purge VMware tools from the target system.
-if zypper --no-refresh --ignore-unknown remove -y open-vm-tools open-vm-tools-desktop 2>&1 | grep -q "Unknown option '--ignore-unknown'" ; then
-  if zypper --no-refresh search --installed-only | grep -q "open-vm-tools-desktop" ; then
+# Only retry if an older zypper rejected --ignore-unknown.
+rc=0
+output=$(zypper --no-refresh --ignore-unknown remove -y open-vm-tools open-vm-tools-desktop 2>&1) || rc=$?
+printf '%s\n' "${output}"
+[ "${rc}" -ne 0 ] || exit 0
+[ "${rc}" -lt 100 ] || exit "${rc}"
+
+case "${output}" in
+  *"Unknown option '--ignore-unknown'"*) ;;
+  *) exit "${rc}" ;;
+esac
+
+# A failed search must not look like an empty package list.
+installed() {
+  list_rc=0
+  list=$(zypper --no-refresh search --installed-only) || list_rc=$?
+  printf '%s\n' "${list}"
+  [ "${list_rc}" -eq 0 ] || [ "${list_rc}" -eq 104 ] || exit "${list_rc}"
+}
+
+installed
+case "${list}" in
+  *open-vm-tools-desktop*)
     zypper --no-refresh remove -y open-vm-tools-desktop
-  fi
+    installed
+    ;;
+esac
 
-  if zypper --no-refresh search --installed-only | grep -q "open-vm-tools" ; then
-    zypper --no-refresh remove -y open-vm-tools
-  fi
-fi
+case "${list}" in
+  *open-vm-tools*) zypper --no-refresh remove -y open-vm-tools ;;
+esac

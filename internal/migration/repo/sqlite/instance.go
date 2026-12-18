@@ -94,6 +94,7 @@ func (i *instance) GetQueueEntryByUUID(ctx context.Context, id uuid.UUID) (*migr
 // UpdateQueueEntry implements migration.InstanceRepo.
 func (i *instance) UpdateQueueEntry(ctx context.Context, entry migration.QueueEntry) error {
 	return transaction.ForceTx(ctx, transaction.GetDBTX(ctx, i.db), func(ctx context.Context, tx transaction.TX) error {
-		return entities.UpdateQueueEntry(ctx, tx, entry.InstanceUUID, entry)
+		_, err := writeQueueEntry(ctx, tx, entry, false)
+		return err
 	})
 }

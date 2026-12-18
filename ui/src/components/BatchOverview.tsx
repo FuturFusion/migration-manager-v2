@@ -139,6 +139,16 @@ const BatchOverview = () => {
       </div>
       <div className="row">
         <div className="col-2 detail-table-header">
+          Allow existing snapshots
+        </div>
+        <div className="col-10 detail-table-cell">
+          {batch?.config.instance_restriction_overrides.allow_existing_snapshots
+            ? "Yes"
+            : "No"}
+        </div>
+      </div>
+      <div className="row">
+        <div className="col-2 detail-table-header">
           Force conflict resolution
         </div>
         <div className="col-10 detail-table-cell">

@@ -77,11 +77,21 @@ type QueueEntry struct {
 	// Time in UTC that the queue entry received a response from the migration worker
 	LastWorkerResponse time.Time
 
+	// Successful background passes on this target, including the initial copy.
+	BackgroundPasses int `json:"background_passes" yaml:"background_passes"`
+
+	// Upper bound on bytes changed in the last successful background pass, or null if unknown.
+	LastPassChangedBytes *int64 `json:"last_pass_changed_bytes" yaml:"last_pass_changed_bytes"`
+
 	// The window that this queue entry will perform the final import steps
 	MigrationWindow MigrationWindow `json:"migration_window" yaml:"migration_window"`
 
 	// Configuration for which target the instance will be placed on.
 	Placement Placement `json:"placement" yaml:"placement"`
+
+	// Disk library this queue entry reads the source disks with, fixed when the entry is created.
+	// Example: openvddk
+	DiskLibrary DiskLibrary `json:"disk_library" yaml:"disk_library"`
 }
 
 // Placement indicates the destination for a queue entry's instance.

@@ -24,6 +24,7 @@ CREATE TABLE "batches" (
     start_date         DATETIME NOT NULL,
     defaults           TEXT NOT NULL,
     config             TEXT NOT NULL,
+    reset_since DATETIME NULL,
     UNIQUE (name)
 );
 CREATE TABLE "instances" (
@@ -80,10 +81,44 @@ CREATE TABLE "queue" (
     migration_window_id              INTEGER,
     placement                        TEXT NOT NULL,
     last_background_sync             DATETIME NOT NULL,
+    disk_library TEXT NOT NULL DEFAULT 'vmware',
+    source_host TEXT NOT NULL DEFAULT '',
+    source_host_read_at DATETIME NOT NULL DEFAULT '0001-01-01 00:00:00',
+    charged_host TEXT NOT NULL DEFAULT '',
+    charged_sessions INTEGER NOT NULL DEFAULT 0,
+    background_passes INTEGER NOT NULL DEFAULT 0,
+    last_pass_changed_bytes INTEGER NULL,
+    worker_recovery_since DATETIME NULL,
+    cursor_generation TEXT NOT NULL DEFAULT '',
+    cursor_seq INTEGER NOT NULL DEFAULT 0,
+    cursor_deliveries INTEGER NOT NULL DEFAULT 0,
+    cursor_preview INTEGER NOT NULL DEFAULT 0,
+    final_guard_diverted INTEGER NOT NULL DEFAULT 0,
+    obligations INTEGER NOT NULL DEFAULT 0,
+    final_power_check_pending BOOLEAN NOT NULL DEFAULT 0,
+    final_restore_suppressed BOOLEAN NOT NULL DEFAULT 0,
+    failed_execution_id TEXT NOT NULL DEFAULT '',
+    failed_command INTEGER NOT NULL DEFAULT 0,
+    cursor_park_seq INTEGER,
+    heartbeat_capable BOOLEAN NOT NULL DEFAULT 0,
     FOREIGN KEY(migration_window_id) REFERENCES migration_windows(id),
     FOREIGN KEY(instance_id)         REFERENCES instances(id) ON DELETE CASCADE,
     FOREIGN KEY(batch_id)            REFERENCES batches(id) ON DELETE CASCADE,
     UNIQUE (instance_id)
+);
+CREATE TABLE queue_cursors (
+    queue_id    INTEGER NOT NULL REFERENCES queue(id) ON DELETE CASCADE,
+    source_disk TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    state       TEXT NOT NULL CHECK(state IN ('INVALID','COMPLETE','PARTIAL')),
+    change_id   TEXT NOT NULL DEFAULT '',
+    generation  TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    high_water  INTEGER NULL,
+    publish_seq INTEGER NOT NULL,
+    PRIMARY KEY (queue_id,
+    source_disk),
+    CHECK(state <> 'COMPLETE' OR change_id <> '')
 );
 CREATE TABLE sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -116,5 +151,5 @@ CREATE TABLE warnings (
     UNIQUE (type, scope, entity_type, entity)
 	);
 
-INSERT INTO schema (version, updated_at) VALUES (20, strftime("%s"))
+INSERT INTO schema (version, updated_at) VALUES (30, strftime("%s"))
 `

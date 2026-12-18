@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lxc/incus/v7/shared/scriptlet"
 	"github.com/lxc/incus/v7/shared/validate"
@@ -15,8 +16,20 @@ import (
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
 
+var (
+	// ErrPlacementLimit indicates that a placement scriptlet exceeded its step or time limit.
+	ErrPlacementLimit = errors.New("Placement scriptlet exceeded its execution limit")
+
+	// errPlacementTimeout is the cause of the run context when the time limit ends a run.
+	errPlacementTimeout = errors.New("Placement scriptlet timed out")
+
+	// The limits of one run. A normal placement scriptlet needs far fewer steps, and milliseconds.
+	placementMaxSteps uint64 = 10_000_000
+	placementTimeout         = 10 * time.Second
+)
+
 func BatchPlacementRun(ctx context.Context, loader *scriptlet.Loader, instance api.Instance, batch api.Batch, usedNetworks []api.Network) (*api.Placement, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeoutCause(ctx, placementTimeout, errPlacementTimeout)
 	defer cancel()
 
 	logFunc := CreateLogger(slog.Default(), "Batch placement scriptlet")
@@ -183,12 +196,42 @@ func BatchPlacementRun(ctx context.Context, loader *scriptlet.Loader, instance a
 		return nil, err
 	}
 
-	go func() {
-		<-ctx.Done()
+	// A run that loops is stopped by the step limit, and a run that takes too long by the time limit.
+	var stepsExceeded bool
+	thread.OnMaxSteps = func(t *starlark.Thread) {
+		stepsExceeded = true
+		t.Cancel("too many steps")
+	}
+
+	thread.SetMaxExecutionSteps(placementMaxSteps)
+
+	stop := context.AfterFunc(ctx, func() { thread.Cancel("Request finished") })
+	defer stop()
+
+	// AfterFunc runs asynchronously even if the caller has already cancelled.
+	if ctx.Err() != nil {
 		thread.Cancel("Request finished")
-	}()
+	}
+
+	// checkLimits returns the error of a run that a limit ended, also of a run that returned after its time limit.
+	checkLimits := func() error {
+		if stepsExceeded {
+			return fmt.Errorf("Placement scriptlet exceeded %d execution steps: %w", placementMaxSteps, ErrPlacementLimit)
+		}
+
+		if context.Cause(ctx) == errPlacementTimeout {
+			return fmt.Errorf("Placement scriptlet exceeded its %s time limit: %w: %w", placementTimeout, ErrPlacementLimit, context.DeadlineExceeded)
+		}
+
+		return nil
+	}
 
 	globals, err := prog.Init(thread, env)
+	limitErr := checkLimits()
+	if limitErr != nil {
+		return nil, limitErr
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("Failed initializing: %w", err)
 	}
@@ -215,6 +258,11 @@ func BatchPlacementRun(ctx context.Context, loader *scriptlet.Loader, instance a
 		{starlark.String("instance"), instv},
 		{starlark.String("batch"), batchv},
 	})
+	limitErr = checkLimits()
+	if limitErr != nil {
+		return nil, limitErr
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("Failed to run: %w", err)
 	}

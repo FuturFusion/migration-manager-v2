@@ -2,6 +2,12 @@ import { useEffect, useState } from "react";
 import { resetBatch, startBatch, stopBatch } from "api/batches";
 import { Batch } from "types/batch";
 
+export const coldMigrationWarning =
+  "VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.";
+
+export const existingSnapshotsWarning =
+  "Snapshots that existed when change tracking was enabled can make background copies miss changed data. Allow existing snapshots only after you confirm, for every VM of the batch with snapshots, that every snapshot was taken after change tracking was last enabled.";
+
 export enum BatchStatus {
   Defined = "Defined",
   Queued = "Queued",

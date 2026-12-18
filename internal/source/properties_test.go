@@ -1,7 +1,6 @@
 package source
 
 import (
-	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -15,17 +14,6 @@ import (
 	"github.com/FuturFusion/migration-manager/internal/ptr"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
-
-type testNetwork struct {
-	object.DistributedVirtualSwitch
-	NetworkID string
-}
-
-func (m *testNetwork) Reference() types.ManagedObjectReference {
-	return types.ManagedObjectReference{
-		Value: m.NetworkID,
-	}
-}
 
 func TestGetProperties(t *testing.T) {
 	s := InternalVMwareSource{
@@ -516,19 +504,7 @@ func TestGetProperties(t *testing.T) {
 			vmProps.Snapshot.RootSnapshotList = append(vmProps.Snapshot.RootSnapshotList, types.VirtualMachineSnapshotTree{Name: c.expectedSnapshotName})
 		}
 
-		networks := []object.NetworkReference{
-			&testNetwork{
-				NetworkID: c.expectedNetworkID,
-				DistributedVirtualSwitch: object.DistributedVirtualSwitch{
-					Common: object.Common{InventoryPath: c.expectedNetwork},
-				},
-			},
-		}
-
-		networkLocationsByID := map[string]string{}
-		for _, n := range networks {
-			networkLocationsByID[parseNetworkID(context.Background(), n)] = n.GetInventoryPath()
-		}
+		networkLocationsByID := map[string]string{c.expectedNetworkID: c.expectedNetwork}
 
 		props, err := s.getVMProperties(vmInfo, vmProps, networkLocationsByID)
 		if c.expectErr {

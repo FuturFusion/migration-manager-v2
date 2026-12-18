@@ -58,6 +58,7 @@ const TargetForm: FC<Props> = ({ target, onSubmit }) => {
     trustedServerCertificateFingerprint: "",
     importLimit: importLimit,
     createLimit: createLimit,
+    workerLookahead: 0,
     connectionTimeout: defaultConnectionTimeout,
   };
 
@@ -73,6 +74,7 @@ const TargetForm: FC<Props> = ({ target, onSubmit }) => {
         target.properties.trusted_server_certificate_fingerprint,
       importLimit: target.properties.import_limit || importLimit,
       createLimit: target.properties.create_limit || createLimit,
+      workerLookahead: target.properties.worker_lookahead || 0,
       connectionTimeout:
         target.properties.connection_timeout || defaultConnectionTimeout,
     };
@@ -93,6 +95,7 @@ const TargetForm: FC<Props> = ({ target, onSubmit }) => {
             values.trustedServerCertificateFingerprint,
           import_limit: values.importLimit,
           create_limit: values.createLimit,
+          worker_lookahead: values.workerLookahead,
           connection_timeout: values.connectionTimeout,
         },
       };
@@ -281,6 +284,24 @@ const TargetForm: FC<Props> = ({ target, onSubmit }) => {
             />
             <Form.Control.Feedback type="invalid">
               {formik.errors.createLimit}
+            </Form.Control.Feedback>
+          </Form.Group>
+          <Form.Group className="mb-3" controlId="workerLookahead">
+            <Form.Label>Worker lookahead</Form.Label>
+            <Form.Control
+              type="number"
+              name="workerLookahead"
+              value={formik.values.workerLookahead}
+              disabled={formik.isSubmitting}
+              onChange={formik.handleChange}
+              onBlur={formik.handleBlur}
+              isInvalid={
+                !!formik.errors.workerLookahead &&
+                formik.touched.workerLookahead
+              }
+            />
+            <Form.Control.Feedback type="invalid">
+              {formik.errors.workerLookahead}
             </Form.Control.Feedback>
           </Form.Group>
           <Form.Group className="mb-3" controlId="connectionTimeout">

@@ -110,3 +110,62 @@ func TestNetworks_SDNTags(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterUsedNetworks(t *testing.T) {
+	network := func(source string, id string) migration.Network {
+		return migration.Network{Source: source, SourceSpecificID: id, Location: source + "/" + id}
+	}
+
+	instance := func(source string, ids ...string) migration.Instance {
+		nics := make([]api.InstancePropertiesNIC, 0, len(ids))
+		for _, id := range ids {
+			nics = append(nics, api.InstancePropertiesNIC{SourceSpecificID: id})
+		}
+
+		return migration.Instance{Source: source, Properties: api.InstanceProperties{NICs: nics}}
+	}
+
+	// A network ID is unique only within its source: the sources A, B and C all have a network "x".
+	nets := migration.Networks{network("B", "x"), network("B", "y"), network("A", "y"), network("A", "x"), network("C", "x"), network("A", "z")}
+	instA := instance("A", "y", "x", "x")
+	instB := instance("B", "x")
+	both := migration.Networks{network("B", "x"), network("A", "y"), network("A", "x")}
+
+	tests := []struct {
+		name      string
+		instances migration.Instances
+
+		want migration.Networks
+	}{
+		{
+			name:      "two sources use the same network ID, A first",
+			instances: migration.Instances{instA, instB},
+
+			want: both,
+		},
+		{
+			name:      "two sources use the same network ID, B first",
+			instances: migration.Instances{instB, instA},
+
+			want: both,
+		},
+		{
+			name:      "one source",
+			instances: migration.Instances{instA},
+
+			want: migration.Networks{network("A", "y"), network("A", "x")},
+		},
+		{
+			name:      "no instances",
+			instances: nil,
+
+			want: migration.Networks{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, migration.FilterUsedNetworks(nets, tc.instances))
+		})
+	}
+}

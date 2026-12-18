@@ -1,0 +1,36 @@
+OpenVDDK runtime kit 0.7.6, vendored release
+============================================
+
+The amd64 worker image installs the unmodified kit from this directory at
+/usr/lib/openvddk/0.7.6 (worker/mkosi.conf.d/12-openvddk.sh). Other
+architectures skip it. The image build does not download the kit.
+
+Files
+-----
+
+openvddk-runtime-0.7.6-bbfde2bf3776.tar.gz
+    The release archive, byte for byte (17,496,766 bytes).
+    Source:   https://github.com/openvddk/openvddk
+    Release:  v0.7.6 (2026-12-07), commit bbfde2bf3776
+    License:  Apache License, Version 2.0 (Apache-2.0)
+    Download: https://github.com/openvddk/openvddk/releases/download/v0.7.6/openvddk-runtime-0.7.6-bbfde2bf3776.tar.gz
+    Archive SHA-256: 3d840e6c326c9e9f7051be5b19a86ec593f5589d7b9286e55f8f936059a5e448
+    Library: lib/libvixDiskLib.so.8.0.3
+    Library SHA-256: 0ee1984a15adf9c8935612467928aec699f98f44fb3e3fc1e2effbf91ffd514f
+
+The archive SHA-256 matches the entry in the release SHA256SUMS:
+    https://github.com/openvddk/openvddk/releases/download/v0.7.6/SHA256SUMS
+
+The kit's SBOM.spdx.json is byte-identical to the release SBOM:
+    https://github.com/openvddk/openvddk/releases/download/v0.7.6/sbom.spdx.json
+    Namespace: https://openvddk.com/spdx/openvddk-0.7.6-bbfde2bf3776
+
+The image build checks the archive SHA-256, the kit's own SHA256SUMS, the
+library SHA-256, the notice files (LICENSE, NOTICE, THIRD-PARTY-NOTICES,
+SBOM.spdx.json, BUILD.txt) and the library links.
+
+Do not edit the archive. For a new release, check the new archive against
+that release's SHA256SUMS. Change the archive, the pins in
+worker/mkosi.conf.d/12-openvddk.sh and internal/migratekit/nbdkit/library.go,
+the entry in THIRD_PARTY_NOTICES.txt and this README together, and build the
+worker image again (make -C worker) before the change is merged.

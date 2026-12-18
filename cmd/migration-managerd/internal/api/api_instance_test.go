@@ -30,6 +30,7 @@ func TestInstanceDumpPost(t *testing.T) {
 	uuid1 := uuid.New()
 	uuid2 := uuid.New()
 
+	connect, disconnect := trackSourceConnections(t)
 	cases := []struct {
 		name           string
 		uuid           string
@@ -59,8 +60,9 @@ func TestInstanceDumpPost(t *testing.T) {
 			uuid: uuid1.String(),
 			setupMock: func() source.Source {
 				return &source.SourceMock{
-					TimeoutFunc: func() time.Duration { return time.Second },
-					ConnectFunc: func(ctx context.Context) error { return nil },
+					TimeoutFunc:    func() time.Duration { return time.Second },
+					ConnectFunc:    connect,
+					DisconnectFunc: disconnect,
 					DumpVMFunc: func(ctx context.Context, id uuid.UUID) (vm source.RawVMwareVM, err error) {
 						return vm, fmt.Errorf("not found")
 					},
@@ -73,8 +75,9 @@ func TestInstanceDumpPost(t *testing.T) {
 			uuid: uuid1.String(),
 			setupMock: func() source.Source {
 				return &source.SourceMock{
-					TimeoutFunc: func() time.Duration { return time.Second },
-					ConnectFunc: func(ctx context.Context) error { return nil },
+					TimeoutFunc:    func() time.Duration { return time.Second },
+					ConnectFunc:    connect,
+					DisconnectFunc: disconnect,
 					DumpVMFunc: func(ctx context.Context, id uuid.UUID) (vm source.RawVMwareVM, err error) {
 						vm.Name = "sample-vm"
 						return vm, nil

@@ -5,13 +5,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
 	incusTLS "github.com/lxc/incus/v7/shared/tls"
+	zitadeloidc "github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"github.com/FuturFusion/migration-manager/internal/client/oidc"
 	"github.com/FuturFusion/migration-manager/internal/migration"
@@ -132,7 +135,12 @@ func targetsGet(d *Daemon, r *http.Request) response.Response {
 
 		result := make([]api.Target, 0, len(targets))
 		for _, tgt := range targets {
-			result = append(result, tgt.ToAPI())
+			apiTarget, err := publicTarget(tgt)
+			if err != nil {
+				return response.InternalError(nil)
+			}
+
+			result = append(result, apiTarget)
 		}
 
 		return response.SyncResponse(true, result)
@@ -187,6 +195,11 @@ func targetsPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	apiTarget.Properties, err = resolveTargetProperties(apiTarget.Properties, nil)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
 	tgt, err := d.target.Create(r.Context(), migration.Target{
 		Name:       apiTarget.Name,
 		TargetType: apiTarget.TargetType,
@@ -209,12 +222,7 @@ func targetsPost(d *Daemon, r *http.Request) response.Response {
 
 	// If the target is using OIDC, get the authentication URL and return it to the user.
 	if tgt.GetExternalConnectivityStatus() == api.EXTERNALCONNECTIVITYSTATUS_WAITING_OIDC {
-		trustedCert := tgt.GetServerCertificate()
-		if trustedCert != nil && incusTLS.CertFingerprint(trustedCert) != strings.ToLower(strings.ReplaceAll(tgt.GetTrustedServerCertificateFingerprint(), ":", "")) {
-			trustedCert = nil
-		}
-
-		u, err := getOIDCAuthURL(d, tgt.Name, tgt.GetEndpoint(), trustedCert)
+		u, err := getOIDCAuthURL(d, tgt)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -222,13 +230,63 @@ func targetsPost(d *Daemon, r *http.Request) response.Response {
 		metadata["OIDCURL"] = u
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewTargetEvent(event.TargetCreated, r, tgt.ToAPI(), tgt.Name))
+	d.logHandler.SendLifecycle(r.Context(), event.NewTargetEvent(event.TargetCreated, r, targetForEvent(tgt), tgt.Name))
 
 	return response.SyncResponseLocation(true, metadata, "/"+api.APIVersion+"/targets/"+apiTarget.Name)
 }
 
-func getOIDCAuthURL(d *Daemon, targetName string, endpointURL string, trustedCert *x509.Certificate) (string, error) {
-	apiEndpoint, _ := url.JoinPath(endpointURL, "/1.0")
+// oidcLoginBinding holds the target values that a target OIDC login was started for. A completion applies its tokens
+// only to a target that still has them, so the tokens never reach another target, endpoint or trust.
+type oidcLoginBinding struct {
+	targetID                            int64
+	endpoint                            string
+	trustedServerCertificateFingerprint string
+	tlsClientCert                       string
+	tlsClientKey                        string
+}
+
+// effectiveOIDCTrustedServerCertificate returns the stored server certificate of tgt when its fingerprint is the
+// trusted one, and nil otherwise.
+func effectiveOIDCTrustedServerCertificate(tgt *migration.Target) *x509.Certificate {
+	trustedCert := tgt.GetServerCertificate()
+	if trustedCert != nil && incusTLS.CertFingerprint(trustedCert) != strings.ToLower(strings.ReplaceAll(tgt.GetTrustedServerCertificateFingerprint(), ":", "")) {
+		return nil
+	}
+
+	return trustedCert
+}
+
+// newOIDCLoginBinding returns the login binding of tgt with the effective trusted certificate trustedCert.
+func newOIDCLoginBinding(tgt *migration.Target, trustedCert *x509.Certificate) (oidcLoginBinding, error) {
+	var properties api.IncusProperties
+	err := json.Unmarshal(tgt.Properties, &properties)
+	if err != nil {
+		return oidcLoginBinding{}, fmt.Errorf("Failed to read the properties of target %q: %w", tgt.Name, err)
+	}
+
+	binding := oidcLoginBinding{
+		targetID:      tgt.ID,
+		endpoint:      tgt.GetEndpoint(),
+		tlsClientCert: properties.TLSClientCert,
+		tlsClientKey:  properties.TLSClientKey,
+	}
+
+	if trustedCert != nil {
+		binding.trustedServerCertificateFingerprint = incusTLS.CertFingerprint(trustedCert)
+	}
+
+	return binding, nil
+}
+
+func getOIDCAuthURL(d *Daemon, tgt migration.Target) (string, error) {
+	trustedCert := effectiveOIDCTrustedServerCertificate(&tgt)
+	binding, err := newOIDCLoginBinding(&tgt, trustedCert)
+	if err != nil {
+		return "", err
+	}
+
+	targetName := tgt.Name
+	apiEndpoint, _ := url.JoinPath(binding.endpoint, "/1.0")
 	req, err := http.NewRequest(http.MethodGet, apiEndpoint, nil)
 	if err != nil {
 		return "", err
@@ -247,23 +305,73 @@ func getOIDCAuthURL(d *Daemon, targetName string, endpointURL string, trustedCer
 	go func() {
 		err := oidcClient.WaitForToken(resp, provider)
 		connectivityStatus := api.MapExternalConnectivityStatusToStatus(err)
-
-		tgt, err := d.target.GetByName(context.TODO(), targetName)
-		if err != nil {
-			return
-		}
-
 		tokens := oidcClient.GetOIDCTokens()
-		tgt.SetExternalConnectivityStatus(connectivityStatus)
-		tgt.SetOIDCTokens(&tokens)
-		tgt.EndpointFunc = func(t api.Target) (migration.TargetEndpoint, error) {
+		_ = completeOIDCTargetLogin(context.TODO(), d, targetName, binding, connectivityStatus, &tokens, func(t api.Target) (migration.TargetEndpoint, error) {
 			return target.NewTarget(t)
-		}
-
-		_ = d.target.Update(context.TODO(), targetName, tgt)
+		})
 	}()
 
 	return tokenURL, nil
+}
+
+// completeOIDCTargetLogin applies the result of a target OIDC login to the target named targetName, but only when that
+// target still has the values of binding: otherwise the target changed during the login and the result is dropped
+// before any token is set or sent.
+func completeOIDCTargetLogin(ctx context.Context, d *Daemon, targetName string, binding oidcLoginBinding, connectivityStatus api.ExternalConnectivityStatus, tokens *zitadeloidc.Tokens[*zitadeloidc.IDTokenClaims], endpointFunc func(api.Target) (migration.TargetEndpoint, error)) error {
+	tgt, err := d.target.GetByName(ctx, targetName)
+	if err != nil {
+		return err
+	}
+
+	current, err := newOIDCLoginBinding(tgt, effectiveOIDCTrustedServerCertificate(tgt))
+	if err != nil {
+		return err
+	}
+
+	if current != binding {
+		slog.Info("Target changed during the OIDC login; discarding the login result", slog.String("target", targetName))
+		return nil
+	}
+
+	checkedHash, err := util.EtagHash(tgt)
+	if err != nil {
+		return err
+	}
+
+	tgt.SetExternalConnectivityStatus(connectivityStatus)
+	tgt.SetOIDCTokens(tokens)
+	tgt.EndpointFunc = endpointFunc
+
+	// The connectivity check runs first, outside any transaction; Update only stores.
+	err = d.target.PrepareUpdate(ctx, tgt)
+	if err != nil {
+		return err
+	}
+
+	return storeOIDCTarget(ctx, d, targetName, tgt, checkedHash)
+}
+
+// storeOIDCTarget stores the target that an OIDC login completed, unless the target changed after the login read it
+// (checkedHash): the newer change stays, and it started its own login when it needs one.
+func storeOIDCTarget(ctx context.Context, d *Daemon, targetName string, tgt *migration.Target, checkedHash string) error {
+	return transaction.Do(ctx, func(ctx context.Context) error {
+		current, err := d.target.GetByName(ctx, targetName)
+		if err != nil {
+			return err
+		}
+
+		currentHash, err := util.EtagHash(current)
+		if err != nil {
+			return err
+		}
+
+		if current.ID != tgt.ID || currentHash != checkedHash {
+			slog.Info("Target changed during the OIDC login; the newer change stays", slog.String("target", targetName))
+			return nil
+		}
+
+		return d.target.Update(ctx, targetName, tgt)
+	})
 }
 
 // swagger:operation DELETE /1.0/targets/{name} targets target_delete
@@ -300,7 +408,7 @@ func targetDelete(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		apiTarget = t.ToAPI()
+		apiTarget = targetForEvent(*t)
 
 		return d.target.DeleteByName(ctx, name)
 	})
@@ -361,11 +469,17 @@ func targetGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	return response.SyncResponseETag(
-		true,
-		tgt.ToAPI(),
-		tgt,
-	)
+	hash, err := util.EtagHash(tgt)
+	if err != nil {
+		return response.InternalError(nil)
+	}
+
+	apiTarget, err := publicTarget(*tgt)
+	if err != nil {
+		return response.InternalError(nil)
+	}
+
+	return response.SyncResponseETag(true, apiTarget, publicSeed("target", hash))
 }
 
 // swagger:operation PUT /1.0/targets/{name} targets target_put
@@ -412,23 +526,24 @@ func targetPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	ctx, trans := transaction.Begin(r.Context())
-	defer func() {
-		rollbackErr := trans.Rollback()
-		if rollbackErr != nil {
-			response.SmartError(fmt.Errorf("Transaction rollback failed: %v, reason: %w", rollbackErr, err))
-		}
-	}()
-
-	currentTarget, err := d.target.GetByName(ctx, name)
+	currentTarget, err := d.target.GetByName(r.Context(), name)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed to get target %q: %w", name, err))
 	}
 
-	// Validate ETag
-	err = util.EtagCheck(r, currentTarget)
+	checkedHash, err := util.EtagHash(currentTarget)
 	if err != nil {
-		return response.PreconditionFailed(err)
+		return response.SmartError(err)
+	}
+
+	err = util.EtagCheck(r, publicSeed("target", checkedHash))
+	if err != nil {
+		return response.PreconditionFailed(nil)
+	}
+
+	apiTarget.Properties, err = resolveTargetProperties(apiTarget.Properties, currentTarget.Properties)
+	if err != nil {
+		return response.BadRequest(err)
 	}
 
 	tgt := &migration.Target{
@@ -439,6 +554,40 @@ func targetPut(d *Daemon, r *http.Request) response.Response {
 		EndpointFunc: func(t api.Target) (migration.TargetEndpoint, error) {
 			return target.NewTarget(t)
 		},
+	}
+
+	// The connectivity check calls the target: it runs before the transaction, which holds the only database
+	// connection.
+	err = d.target.PrepareUpdate(r.Context(), tgt)
+	if err != nil {
+		return response.SmartError(fmt.Errorf("Failed updating target %q: %w", apiTarget.Name, err))
+	}
+
+	ctx, trans := transaction.Begin(r.Context())
+	defer func() {
+		rollbackErr := trans.Rollback()
+		if rollbackErr != nil {
+			response.SmartError(fmt.Errorf("Transaction rollback failed: %v, reason: %w", rollbackErr, err))
+		}
+	}()
+
+	// The target must be the one that the request and the check were based on.
+	currentTarget, err = d.target.GetByName(ctx, name)
+	if errors.Is(err, migration.ErrNotFound) {
+		return response.PreconditionFailed(fmt.Errorf("Target %q changed during the connectivity check; send the request again", name))
+	}
+
+	if err != nil {
+		return response.SmartError(fmt.Errorf("Failed to get target %q: %w", name, err))
+	}
+
+	currentHash, err := util.EtagHash(currentTarget)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	if currentTarget.ID != tgt.ID || currentHash != checkedHash {
+		return response.PreconditionFailed(fmt.Errorf("Target %q changed during the connectivity check; send the request again", name))
 	}
 
 	err = d.target.Update(ctx, name, tgt)
@@ -461,12 +610,7 @@ func targetPut(d *Daemon, r *http.Request) response.Response {
 
 	// If the target is using OIDC, get the authentication URL and return it to the user.
 	if tgt.GetExternalConnectivityStatus() == api.EXTERNALCONNECTIVITYSTATUS_WAITING_OIDC {
-		trustedCert := tgt.GetServerCertificate()
-		if trustedCert != nil && incusTLS.CertFingerprint(trustedCert) != strings.ToLower(strings.ReplaceAll(tgt.GetTrustedServerCertificateFingerprint(), ":", "")) {
-			trustedCert = nil
-		}
-
-		u, err := getOIDCAuthURL(d, tgt.Name, tgt.GetEndpoint(), trustedCert)
+		u, err := getOIDCAuthURL(d, *tgt)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -474,7 +618,7 @@ func targetPut(d *Daemon, r *http.Request) response.Response {
 		metadata["OIDCURL"] = u
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewTargetEvent(event.TargetModified, r, tgt.ToAPI(), tgt.Name))
+	d.logHandler.SendLifecycle(r.Context(), event.NewTargetEvent(event.TargetModified, r, targetForEvent(*tgt), tgt.Name))
 
 	return response.SyncResponseLocation(true, metadata, "/"+api.APIVersion+"/targets/"+apiTarget.Name)
 }

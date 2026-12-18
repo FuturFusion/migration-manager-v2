@@ -1,0 +1,31 @@
+Worker kernel v7.3.8-1, vendored package
+========================================
+
+The worker image installs the unmodified kernel package from this directory
+(worker/mkosi.conf.d/01-kernel.sh). Only amd64 is vendored; an image build for
+another architecture stops. The image build does not download the kernel.
+
+Files
+-----
+
+debian-13-amd64-virtio-linux-image-7.3.8-1-virtio-futurfusion_7.3.8-1_amd64.deb
+    The release asset, byte for byte (30,685,448 bytes).
+    Package:  linux-image-7.3.8-1-virtio-futurfusion 7.3.8-1 amd64
+    License:  GPL-2.0 (the Linux kernel); the package's copyright file is
+              /usr/share/doc/linux-image-7.3.8-1-virtio-futurfusion/copyright
+              in the worker image
+    SHA-256:  1324419e4d053223382662bfd16f0e015dc8100cba458260a0f7360d43064720
+    Origin (provenance only, not used by the build):
+              https://github.com/FuturFusion/kernel-builds/releases/download/v7.3.8-1/debian-13-amd64-virtio-linux-image-7.3.8-1-virtio-futurfusion_7.3.8-1_amd64.deb
+
+The kit that a customer receives carries this GPL binary in the worker image;
+the written source offer in docs/mmv2/INSTALL.md covers its source.
+
+The image build checks the SHA-256 and the package name, version and
+architecture before it installs the package.
+
+Do not edit the package. For a new kernel, check the new package against two
+independent downloads, then change the package, the pins in
+worker/mkosi.conf.d/01-kernel.sh (release, version, amd64_sha256) and this
+README together, and build the worker image again (make -C worker) before the
+change is merged.

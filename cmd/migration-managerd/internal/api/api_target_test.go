@@ -29,7 +29,6 @@ import (
 	"github.com/FuturFusion/migration-manager/internal/queue"
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/auth/oidc"
-	"github.com/FuturFusion/migration-manager/internal/server/util"
 	"github.com/FuturFusion/migration-manager/internal/target"
 	"github.com/FuturFusion/migration-manager/internal/testcert"
 	"github.com/FuturFusion/migration-manager/internal/transaction"
@@ -245,6 +244,7 @@ func TestTargetPut(t *testing.T) {
 		targetName string
 		targetJSON string
 		targetEtag string
+		useGET     bool
 
 		wantHTTPStatus int
 	}{
@@ -261,16 +261,7 @@ func TestTargetPut(t *testing.T) {
 
 			targetName: "foo",
 			targetJSON: `{"name": "foo", "target_type": "incus", "properties": {"endpoint": "https://some-endpoint", "connection_timeout": "10m"}}`,
-			targetEtag: func() string {
-				etag, err := util.EtagHash(migration.Target{
-					ID:         1,
-					Name:       "foo",
-					TargetType: api.TARGETTYPE_INCUS,
-					Properties: json.RawMessage(`{"endpoint": "bar", "connectivity_status": "OK", "connection_timeout": "10m0s"}`),
-				})
-				require.NoError(t, err)
-				return etag
-			}(),
+			useGET:     true,
 
 			wantHTTPStatus: http.StatusCreated,
 		},
@@ -327,9 +318,15 @@ func TestTargetPut(t *testing.T) {
 			client, srvURL := startTestDaemon(t, daemon, []APIEndpoint{targetsCmd, targetCmd}, nil)
 			seedDBWithConnectivityTarget(t, daemon)
 
-			headers := map[string]string{
-				"If-Match": tc.targetEtag,
+			etag := tc.targetEtag
+			if tc.useGET {
+				code, body, header := probeAPIHeaders(t, client, http.MethodGet, srvURL+"/1.0/targets/"+tc.targetName, http.NoBody, nil)
+				require.Equal(t, http.StatusOK, code, body)
+				etag = header.Get("ETag")
+				require.NotEmpty(t, etag)
 			}
+
+			headers := map[string]string{"If-Match": etag}
 
 			// Execute test
 			statusCode, _ := probeAPI(t, client, http.MethodPut, srvURL+fmt.Sprintf("/1.0/targets/%s", tc.targetName), bytes.NewBufferString(tc.targetJSON), headers)
@@ -341,6 +338,13 @@ func TestTargetPut(t *testing.T) {
 }
 
 func probeAPI(t *testing.T, client *http.Client, method string, url string, requestBody io.Reader, headers map[string]string) (statusCode int, responseBody string) {
+	t.Helper()
+
+	statusCode, responseBody, _ = probeAPIHeaders(t, client, method, url, requestBody, headers)
+	return statusCode, responseBody
+}
+
+func probeAPIHeaders(t *testing.T, client *http.Client, method string, url string, requestBody io.Reader, headers map[string]string) (int, string, http.Header) {
 	t.Helper()
 
 	req, err := http.NewRequest(method, url, requestBody)
@@ -358,15 +362,21 @@ func probeAPI(t *testing.T, client *http.Client, method string, url string, requ
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 
-	return resp.StatusCode, string(body)
+	return resp.StatusCode, string(body), resp.Header
 }
 
 func daemonSetup(t *testing.T) *Daemon {
 	t.Helper()
 
+	return daemonSetupAt(t, t.TempDir())
+}
+
+// daemonSetupAt sets up a daemon on the database directory tmpDir, also an existing one.
+func daemonSetupAt(t *testing.T, tmpDir string) *Daemon {
+	t.Helper()
+
 	var err error
 
-	tmpDir := t.TempDir()
 	require.NoError(t, os.Setenv("MIGRATION_MANAGER_DIR", tmpDir))
 	require.NoError(t, os.Unsetenv("MIGRATION_MANAGER_TESTING"))
 
@@ -388,6 +398,9 @@ func daemonSetup(t *testing.T) *Daemon {
 	daemon.db, _, err = db.OpenDatabase(tmpDir, true)
 	require.NoError(t, err)
 
+	// The owner registry relies on one database connection to order its checks with the transactions.
+	require.Equal(t, 1, daemon.db.DB.Stats().MaxOpenConnections)
+
 	tx := transaction.Enable(daemon.db.DB)
 	entities.PreparedStmts, err = entities.PrepareStmts(tx, false)
 	require.NoError(t, err)
@@ -395,10 +408,17 @@ func daemonSetup(t *testing.T) *Daemon {
 	daemon.artifact = migration.NewArtifactService(sqlite.NewArtifact(tx), daemon.os)
 	daemon.source = migration.NewSourceService(sqlite.NewSource(tx))
 	daemon.target = migration.NewTargetService(sqlite.NewTarget(tx))
-	daemon.instance = migration.NewInstanceService(sqlite.NewInstance(tx))
-	daemon.batch = migration.NewBatchService(sqlite.NewBatch(tx), daemon.instance)
+	owners := migration.NewRecoveringEntryOwners(daemon.recoverOwnedSource)
+	t.Cleanup(func() { require.Zero(t, owners.Len(), "a test left an owner in the registry") })
+	batches := sqlite.NewBatch(tx)
+	entries := sqlite.NewQueue(tx)
+	daemon.instance = migration.NewInstanceService(sqlite.NewInstance(tx), migration.WithInstanceEntryOwners(owners, batches))
+	daemon.batch = migration.NewBatchService(batches, daemon.instance, migration.WithBatchEntryOwners(owners, entries))
 	daemon.window = migration.NewWindowService(sqlite.NewMigrationWindow(tx))
-	daemon.queue = migration.NewQueueService(sqlite.NewQueue(tx), daemon.batch, daemon.instance, daemon.source, daemon.target, daemon.window)
+	daemon.owners = owners
+	queueSvc := migration.NewQueueService(entries, sqlite.NewQueueCursors(tx), daemon.batch, daemon.instance, daemon.source, daemon.target, daemon.window, daemon.queueOptions()...)
+	daemon.queue = queueSvc
+	daemon.resets = queueSvc.BatchResets(batches)
 	daemon.network = migration.NewNetworkService(sqlite.NewNetwork(tx))
 	daemon.warning = migration.NewWarningService(sqlite.NewWarning(tx))
 	daemon.queueHandler = queue.NewMigrationHandler(daemon.batch, daemon.instance, daemon.network, daemon.source, daemon.target, daemon.queue, daemon.window)
@@ -460,6 +480,7 @@ func seedDBWithConnectivityTarget(t *testing.T, daemon *Daemon) {
 		ConnectFunc: func(ctx context.Context) error {
 			return nil
 		},
+		DisconnectFunc: func(ctx context.Context) error { return nil },
 		DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
 			return api.EXTERNALCONNECTIVITYSTATUS_OK, nil
 		},

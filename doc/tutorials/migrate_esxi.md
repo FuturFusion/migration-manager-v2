@@ -123,6 +123,7 @@ The next step is to add a target, this follows a similar pattern to sources. Her
     $ migration-manager  target add "incus01" "https://10.1.0.101:8443"
     How many instances can be concurrently imported? [default=50]:
     How many instances can be concurrently created? [default=10]:
+    How many spare migration workers can be created before an import place is free? [default=0]:
     Specify the timeout for connecting to the target [default=5m0s]:
     Use OIDC or TLS certificates to authenticate to target? [default=oidc]: tls
     Please enter the absolute path to client TLS certificate: /path/to/client.crt
@@ -134,6 +135,7 @@ The next step is to add a target, this follows a similar pattern to sources. Her
     Endpoint [default=https://10.1.0.101:8443]:
     How many instances can be concurrently imported? [default=50]:
     How many instances can be concurrently created? [default=10]:
+    How many spare migration workers can be created before an import place is free? [default=0]:
     Specify the timeout for connecting to the target [default=5m0s]:
     Update configured authentication? (yes/no) [default=no]:
     Manually-set trusted TLS cert SHA256 fingerprint []: d0d4e9f057523006b30ba8e1f269d048238853786956d7285ca325077ba5e8ca
@@ -202,6 +204,7 @@ Now we can create a batch of instances to be migrated, and set up the migration 
             allow_unknown_os: false
             allow_no_ipv4: false
             allow_no_background_import: false
+            allow_existing_snapshots: false
         background_sync_interval: 1h
         final_background_sync_limit: 10m
 
@@ -219,7 +222,7 @@ The matching instances in a batch can then be inspected:
 `````
 
 Here we have set up an `include_expression` filter that matches 2 instances from a source: the location path contains either `Win2016` or `CentOS`, and all matches must have exactly one disk.
-Most fields are left with their defaults, and we have added a single migration window that lasts 10 minutes. While waiting for the migration window to begin, background sync will top-up every 1 hour, and perform one final top-up 10 minutes before the migration window starts.
+Most fields are left with their defaults, and we have added a single migration window that lasts 10 minutes. A top-up requires at least an hour since the last successful background copy finished and at least 10 minutes until the window starts.
 
 Once the batch is explicitly started, the target instances will be created on the target, and begin pulling data from the still-running source VMs. The source VMs will not be stopped until the migration window starts, and if the migration does not complete before the window ends, then the migration will fail for that VM and it will be turned back on.
 

@@ -8,8 +8,19 @@ Several global settings are available to be configured in Migration Manager:
 | :---                | :---                                                                    | :---                  | :---             |
 | `sync_interval`     | Interval over which data from all sources will be periodically resynced | number(h/m/s)         | 10m (10 minutes) |
 | `disable_auto_sync` | Whether automatic periodic sync should be disabled                      | true/false            | false            |
+| `disable_ranked_dispatch` | Whether the ranked dispatch of disk copies and the creation holds are disabled (see below) | true/false | false |
 | `log_level`         | Daemon log level                                                        | INFO,WARN,DEBUG,ERROR | WARN             |
 | `log_targets`       | List of additional logging targets                                      |                       |                  |
+
+### Ranked dispatch
+
+When a disk copy can not start because an import place of its source or target, a background place of its batch, or
+the NFC sessions or NFC memory of its ESXi host are taken, it waits, and it keeps that capacity free for itself: a copy
+that goes after it in the planner order (final imports first, then first copies with the larger VM first, then repeated
+passes with the oldest one first) starts only beside that reservation. The reservation ends 30 seconds after the last
+poll of the waiting worker. Set `disable_ranked_dispatch` to `true` to turn this off at once, with no restart: disk
+copies are then checked against the import limits and the host caps only, in the order in which the workers poll, as
+before. The change clears every reservation.
 
 ### Log targets
 
@@ -55,8 +66,20 @@ See [Events](events) for more information about logging events.
 | `issuer`      | OIDC issuer                                                | string   |         |
 | `client_id`   | OIDC client ID used for communication with OIDC issuer     | string   |         |
 | `scope`       | Scopes to be requested                                     | string   |         |
-| `audience`    | Audience the OIDC tokens should be verified against        | string   |         |
+| `audience`    | Audience that OIDC access tokens must contain in their `aud` claim; required when OIDC is enabled | string   |         |
 | `claim`       | Claim which should be used to identify the user or subject | string   |         |
+
+The `audience` is required when OIDC is enabled (`issuer` and `client_id` set). Migration Manager accepts an OIDC
+access token only when its `aud` claim contains this exact value, so that a token that the same identity provider issued
+only to another application is refused. Configure the identity provider to put this value into the access tokens that it
+issues for Migration Manager, for example with an audience mapper or an API identifier. Use a value that only these
+access tokens carry, not the client ID, because ID tokens carry the client ID as their audience.
+
+A change of the OIDC or OpenFGA settings that leaves OIDC enabled without an audience is refused. An existing
+configuration without an audience still loads, but every OIDC user is refused until the audience is set. After the
+audience is set, users may need to log in again, because tokens and refresh grants issued before may not carry it.
+A client with a trusted TLS certificate can still connect meanwhile; a browser that still sends an OIDC cookie must log
+out first, because a request with OIDC credentials does not fall back to the certificate.
 
 ### OpenFGA
 

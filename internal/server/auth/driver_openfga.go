@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,14 @@ import (
 	"github.com/openfga/go-sdk/credentials"
 
 	"github.com/FuturFusion/migration-manager/internal/logger"
+	"github.com/FuturFusion/migration-manager/internal/logsanitize"
 )
+
+// connectAttemptTimeout bounds one background connection attempt to the OpenFGA server.
+var connectAttemptTimeout = 10 * time.Second
+
+// connectRetryInterval is the wait between two failed background connection attempts.
+var connectRetryInterval = 30 * time.Second
 
 // FGA represents an OpenFGA authorizer.
 type FGA struct {
@@ -108,12 +116,16 @@ func (f *FGA) load(ctx context.Context, certificateFingerprints []string, opts O
 	f.shutdownCtx, f.shutdownCancel = context.WithCancel(context.Background())
 
 	// Connect in the background.
+	attemptTimeout, retryInterval := connectAttemptTimeout, connectRetryInterval
 	go func(ctx context.Context) {
 		first := true
 
 		for {
-			// Attempt a connection.
-			err := f.connect(ctx)
+			// Attempt a connection. Each attempt has its own deadline, so a server that does not answer cannot stop the
+			// retries.
+			attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+			err := f.connect(attemptCtx)
+			cancel()
 			if err == nil {
 				slog.Info("Connection with OpenFGA established")
 
@@ -126,14 +138,14 @@ func (f *FGA) load(ctx context.Context, certificateFingerprints []string, opts O
 
 			// Handle re-tries.
 			if first {
-				slog.Warn("Unable to connect to the OpenFGA server, will retry every 30s", logger.Err(err))
+				slog.Warn("Unable to connect to the OpenFGA server, will retry", slog.Duration("interval", retryInterval), logger.Err(err))
 				first = false
 			}
 
 			select {
-			case <-time.After(30 * time.Second):
+			case <-time.After(retryInterval):
 				continue
-			case <-f.shutdownCtx.Done():
+			case <-ctx.Done():
 				return
 			}
 		}
@@ -214,10 +226,22 @@ func (f *FGA) CheckPermission(ctx context.Context, r *http.Request, object Objec
 		return f.tls.CheckPermission(ctx, r, object, entitlement)
 	}
 
+	// Only OIDC users are checked against OpenFGA.
+	if details.Protocol != api.AuthenticationMethodOIDC {
+		return api.StatusErrorf(http.StatusForbidden, "Authentication protocol %q is not supported by the OpenFGA authorization driver", details.Protocol)
+	}
+
+	// Every username must map to its own OpenFGA user object. The object escapes only "/" (as "%2F"), so a name that
+	// contains "%" could share the object of another name, and "*" is the wildcard object of all users.
+	if details.Username == "" || details.Username == "*" || strings.Contains(details.Username, "%") {
+		return api.StatusErrorf(http.StatusForbidden, "OIDC usernames that are empty, \"*\" or contain \"%%\" are not supported")
+	}
+
 	// If offline, return a clear error to the user.
+	// Read the flag only: the remote check below runs without the lock, so concurrent requests do not wait for each other.
 	f.onlineMu.Lock()
 	online := f.online
-	defer f.onlineMu.Unlock()
+	f.onlineMu.Unlock()
 	if !online {
 		return api.StatusErrorf(http.StatusForbidden, "The authorization server is currently offline, please try again later")
 	}
@@ -236,7 +260,7 @@ func (f *FGA) CheckPermission(ctx context.Context, r *http.Request, object Objec
 		body.Relation = string(EntitlementCanView)
 	}
 
-	slog.Debug("Checking OpenFGA relation", slog.Any("object", object), slog.Any("entitlement", entitlement), slog.String("url", r.URL.String()), slog.String("method", r.Method), slog.String("username", username), slog.String("protocol", details.Protocol))
+	slog.Debug("Checking OpenFGA relation", slog.Any("object", object), slog.Any("entitlement", entitlement), slog.String("url", logsanitize.URL(r.URL)), slog.String("method", r.Method), slog.String("username", username), slog.String("protocol", details.Protocol))
 	resp, err := f.client.Check(ctx).Body(body).Execute()
 	if err != nil {
 		return fmt.Errorf("Failed to check OpenFGA relation: %w", err)

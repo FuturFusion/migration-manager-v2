@@ -178,6 +178,10 @@ definitions:
         x-go-package: github.com/FuturFusion/migration-manager/shared/api
     BatchConfig:
         properties:
+            allow_full_copy_at_finalize:
+                description: Allow the final import to copy a disk in full with the source VM powered off when its change-tracking cursor is not valid; this can keep the source VM off for hours.
+                type: boolean
+                x-go-name: AllowFullCopyAtFinalize
             background_sync_interval:
                 $ref: '#/definitions/APIDuration'
             final_background_sync_limit:
@@ -197,6 +201,23 @@ definitions:
                 format: int64
                 type: integer
                 x-go-name: PostMigrationRetries
+            precutover_topup:
+                description: |-
+                    Bounded extra background passes before cutover without migration windows. Empty or "off" keeps the existing
+                    behaviour: the final import starts after the first background copy, and only a cutover that a constraint holds
+                    repeats the interval resync.
+                type: string
+                x-go-name: PrecutoverTopup
+            precutover_topup_converged_bytes:
+                description: Stop when an extra pass reports strictly fewer changed bytes. Zero selects 2 GiB.
+                format: int64
+                type: integer
+                x-go-name: PrecutoverTopupConvergedBytes
+            precutover_topup_max_passes:
+                description: Maximum extra passes in "bounded" mode. Zero selects two.
+                format: int64
+                type: integer
+                x-go-name: PrecutoverTopupMaxPasses
             rerun_scriptlets:
                 description: Whether to re-run scriptlets if a migration restarts
                 type: boolean
@@ -726,7 +747,7 @@ definitions:
             incus_agent:
                 $ref: '#/definitions/IncusAgentConfig'
             ignore_restrictions:
-                description: If true, restrictions that put the VM in a blocked state, preventing migration, will be ignored.
+                description: If true, restrictions that put the VM in a blocked state, preventing migration, will be ignored. VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
                 example: true
                 type: boolean
                 x-go-name: IgnoreRestrictions
@@ -1046,8 +1067,12 @@ definitions:
         x-go-package: github.com/FuturFusion/migration-manager/shared/api
     InstanceRestrictionOverride:
         properties:
+            allow_existing_snapshots:
+                description: Allow background import of instances that have snapshots. Changes can be missed if a snapshot existed when change tracking was enabled.
+                type: boolean
+                x-go-name: AllowExistingSnapshots
             allow_no_background_import:
-                description: Allow migration of instances with no background import support.
+                description: Allow migration of instances with no background import support. VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
                 type: boolean
                 x-go-name: AllowNoBackgroundImport
             allow_no_ipv4:
@@ -1256,6 +1281,11 @@ definitions:
                 description: Time in UTC that the queue entry received a response from the migration worker
                 format: date-time
                 type: string
+            background_passes:
+                description: Successful background passes on this target, including the initial copy.
+                format: int64
+                type: integer
+                x-go-name: BackgroundPasses
             batch_name:
                 description: A human-friendly name for the batch
                 example: MyBatch
@@ -1272,6 +1302,12 @@ definitions:
                 format: uuid
                 type: string
                 x-go-name: InstanceUUID
+            last_pass_changed_bytes:
+                description: Upper bound on bytes changed in the last successful background pass, or null if unknown.
+                format: int64
+                type: integer
+                x-go-name: LastPassChangedBytes
+                x-nullable: true
             migration_status:
                 $ref: '#/definitions/MigrationStatusType'
             migration_status_message:
@@ -1575,6 +1611,55 @@ definitions:
                 x-go-name: Key
         type: object
         x-go-package: github.com/FuturFusion/migration-manager/shared/api
+    SystemCertificateRenewalCheck:
+        description: SystemCertificateRenewalCheck is a completed renewal check of the server certificate, a skipped or failed one too.
+        properties:
+            completed_at:
+                description: Completion time of the check, in UTC.
+                format: date-time
+                type: string
+                x-go-name: CompletedAt
+            result:
+                $ref: '#/definitions/SystemCertificateRenewalResult'
+        type: object
+        x-go-package: github.com/FuturFusion/migration-manager/shared/api
+    SystemCertificateRenewalResult:
+        description: |-
+            SystemCertificateRenewalResult is the result of a renewal check of the server certificate. A result of a failed stage
+            includes a cancellation at that stage.
+        enum:
+            - not_configured
+            - not_due
+            - blocked_active_migrations
+            - queue_check_failed
+            - certificate_update_failed
+            - install_failed
+            - renewed
+        type: string
+        x-go-package: github.com/FuturFusion/migration-manager/shared/api
+    SystemCertificateStatus:
+        description: SystemCertificateStatus is the current server certificate and the last renewal check.
+        properties:
+            acme_configured:
+                description: Whether the ACME configuration is complete. It does not mean that ACME works.
+                type: boolean
+                x-go-name: ACMEConfigured
+            expires_at:
+                description: Expiry of the served server certificate, in UTC; null when it is unknown.
+                format: date-time
+                type: string
+                x-go-name: ExpiresAt
+                x-nullable: true
+            last_check:
+                allOf:
+                    - $ref: '#/definitions/SystemCertificateRenewalCheck'
+                description: |-
+                    Last completed renewal check since the daemon started, or null when none completed yet. It is history:
+                    it can refer to an earlier certificate or ACME configuration.
+                x-go-name: LastCheck
+                x-nullable: true
+        type: object
+        x-go-package: github.com/FuturFusion/migration-manager/shared/api
     SystemNetwork:
         properties:
             rest_server_address:
@@ -1674,7 +1759,9 @@ definitions:
     SystemSecurityOIDC:
         properties:
             audience:
-                description: Audience the OIDC tokens should be verified against.
+                description: |-
+                    Audience that OIDC access tokens must contain in their "aud" claim. Required when OIDC is enabled: without
+                    it, OIDC users are refused.
                 type: string
                 x-go-name: Audience
             claim:
@@ -1719,6 +1806,13 @@ definitions:
                 description: Whether automatic periodic sync of all sources should be disabled.
                 type: boolean
                 x-go-name: DisableAutoSync
+            disable_ranked_dispatch:
+                description: |-
+                    Whether the ranked dispatch of disk copies and the creation holds are disabled. With true, a disk copy is checked
+                    against the import limits and the host caps only, in the order in which the workers poll, as before the planner.
+                example: false
+                type: boolean
+                x-go-name: DisableRankedDispatch
             log_level:
                 description: Daemon log level.
                 type: string
@@ -1801,7 +1895,10 @@ definitions:
                 type: string
                 x-go-name: Name
             properties:
-                description: Properties contains target type specific properties
+                description: |-
+                    Properties contains target type specific properties
+                    For Incus, capacity_check is a string. Omit it or use "" or "enforce" to check memory at creation. Only "off" disables the check.
+                    host_memory_reserve is a nonnegative int64 byte count. Zero or omission keeps the larger of 2 GiB and 10% of each member's memory. A value can only raise this reserve.
                 x-go-name: Properties
             target_type:
                 $ref: '#/definitions/TargetType'
@@ -1816,7 +1913,10 @@ definitions:
                 type: string
                 x-go-name: Name
             properties:
-                description: Properties contains target type specific properties
+                description: |-
+                    Properties contains target type specific properties
+                    For Incus, capacity_check is a string. Omit it or use "" or "enforce" to check memory at creation. Only "off" disables the check.
+                    host_memory_reserve is a nonnegative int64 byte count. Zero or omission keeps the larger of 2 GiB and 10% of each member's memory. A value can only raise this reserve.
                 x-go-name: Properties
         title: TargetPut defines the configurable properties of Target.
         type: object
@@ -2279,6 +2379,8 @@ paths:
                     $ref: '#/responses/BadRequest'
                 "403":
                     $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
                 "500":
                     $ref: '#/responses/InternalServerError'
             summary: Delete an artifact file
@@ -2474,6 +2576,39 @@ paths:
             summary: Update the batch
             tags:
                 - batches
+    /1.0/batches/{name}/:reset:
+        post:
+            description: |-
+                Resets a batch, removes all queue entries, and cleans up incomplete target VMs and volumes.
+                While settling, metadata.message is "The reset completes when the source restores settle."
+            operationId: batches_reset_post
+            parameters:
+                - description: Batch name
+                  in: path
+                  name: name
+                  required: true
+                  type: string
+                - description: Reset all queue entries, even finished ones. Finished instances will not be cleaned up from the target.
+                  in: query
+                  name: force
+                  type: string
+                  x-example: "1"
+            produces:
+                - application/json
+            responses:
+                "200":
+                    $ref: '#/responses/RestoreResponse'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+                "503":
+                    description: Another operation owns a queue entry
+            summary: Reset a batch
+            tags:
+                - batches
     /1.0/batches/{name}/instances:
         get:
             description: Returns a list of instances assigned to this batch (URLs).
@@ -2561,35 +2696,6 @@ paths:
                 "500":
                     $ref: '#/responses/InternalServerError'
             summary: Get instances for the batch
-            tags:
-                - batches
-    /1.0/batches/{name}/reset:
-        post:
-            description: Resets a batch, removes all queue entries, and cleans up incomplete target VMs and volumes.
-            operationId: batches_reset_post
-            parameters:
-                - description: Batch name
-                  in: path
-                  name: name
-                  required: true
-                  type: string
-                - description: Reset all queue entries, even finished ones. Finished instances will not be cleaned up from the target.
-                  in: query
-                  name: force
-                  type: string
-                  x-example: "1"
-            produces:
-                - application/json
-            responses:
-                "200":
-                    $ref: '#/responses/EmptySyncResponse'
-                "400":
-                    $ref: '#/responses/BadRequest'
-                "403":
-                    $ref: '#/responses/Forbidden'
-                "500":
-                    $ref: '#/responses/InternalServerError'
-            summary: Reset a batch
             tags:
                 - batches
     /1.0/batches/{name}/start:
@@ -3471,7 +3577,9 @@ paths:
                 - queue
     /1.0/queue/{uuid}/:cancel:
         post:
-            description: Cancels migration for the queue entry.
+            description: |-
+                Cancels migration for the queue entry.
+                While settling, metadata.message is "Canceled. The source restore completes after the settle time."
             operationId: queue_cancel
             parameters:
                 - description: Queue entry UUID
@@ -3488,13 +3596,15 @@ paths:
                 - application/json
             responses:
                 "200":
-                    $ref: '#/responses/EmptySyncResponse'
+                    $ref: '#/responses/RestoreResponse'
                 "400":
                     $ref: '#/responses/BadRequest'
                 "403":
                     $ref: '#/responses/Forbidden'
                 "500":
                     $ref: '#/responses/InternalServerError'
+                "503":
+                    description: Another operation owns a queue entry
             summary: Cancels the queue entry
             tags:
                 - queue
@@ -3913,12 +4023,49 @@ paths:
             responses:
                 "200":
                     $ref: '#/responses/EmptySyncResponse'
+                "400":
+                    $ref: '#/responses/BadRequest'
                 "500":
                     $ref: '#/responses/InternalServerError'
             summary: Restore a system backup
             tags:
                 - system
     /1.0/system/certificate:
+        get:
+            description: |-
+                Returns the expiry of the served server certificate, whether the ACME configuration is complete, and the last
+                completed renewal check since the daemon started. Reading it does not start a renewal.
+            operationId: system_certificate_get
+            produces:
+                - application/json
+            responses:
+                "200":
+                    description: System certificate status
+                    schema:
+                        description: Sync response
+                        properties:
+                            metadata:
+                                $ref: '#/definitions/SystemCertificateStatus'
+                            status:
+                                description: Status description
+                                example: Success
+                                type: string
+                            status_code:
+                                description: Status code
+                                example: 200
+                                type: integer
+                            type:
+                                description: Response type
+                                example: sync
+                                type: string
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Get the system certificate status
+            tags:
+                - system_certificate
         post:
             consumes:
                 - application/json
@@ -4560,6 +4707,35 @@ responses:
                     x-go-name: ErrorCode
                 type:
                     example: error
+                    type: string
+                    x-go-name: Type
+            type: object
+    RestoreResponse:
+        description: Sync response with empty metadata on completion or a settling state and message
+        schema:
+            properties:
+                metadata:
+                    properties:
+                        message:
+                            type: string
+                            x-go-name: Message
+                        state:
+                            example: settling
+                            type: string
+                            x-go-name: State
+                    type: object
+                    x-go-name: Metadata
+                status:
+                    example: Success
+                    type: string
+                    x-go-name: Status
+                status_code:
+                    example: 200
+                    format: int64
+                    type: integer
+                    x-go-name: StatusCode
+                type:
+                    example: sync
                     type: string
                     x-go-name: Type
             type: object

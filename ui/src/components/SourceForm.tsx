@@ -18,6 +18,10 @@ interface Props {
   onSubmit: (values: Source) => void;
 }
 
+// normalizeFingerprint compares fingerprints as the daemon does: lower case, without colons.
+const normalizeFingerprint = (fingerprint?: string) =>
+  (fingerprint ?? "").toLowerCase().replace(/:/g, "");
+
 const SourceForm: FC<Props> = ({ source, onSubmit }) => {
   const importLimit = 50;
   const [searchParams] = useSearchParams();
@@ -53,8 +57,22 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
       errors.username = "Username is required";
     }
 
+    const limit = values.hostSessionLimit;
+    if (values.sourceType == SourceType.VMware && limit !== "") {
+      if (!Number.isInteger(limit)) {
+        errors.hostSessionLimit = "Host session limit must be an integer";
+      } else if (limit < -1) {
+        errors.hostSessionLimit = "Host session limit must be -1 or greater";
+      }
+    }
+
     return errors;
   };
+
+  const vmware =
+    source?.source_type == SourceType.VMware
+      ? (source.properties as VMwareProperties)
+      : undefined;
 
   let formikInitialValues: SourceFormValues = {
     name: "",
@@ -67,8 +85,11 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
     connectionTimeout: "10m",
     syncTimeout: "10s",
     syncLimit: 1,
+    hostSessionLimit: "",
     datacenters: [],
     authSource: "LOCAL",
+    diskLibrary: "openvddk",
+    diskTransport: "nbdssl",
   };
 
   if (source) {
@@ -84,6 +105,7 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
         ("import_limit" in source.properties &&
           source.properties.import_limit) ||
         importLimit,
+      hostSessionLimit: vmware?.host_session_limit ?? "",
     };
 
     if (source.source_type == SourceType.VMware) {
@@ -99,6 +121,11 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
       formikInitialValues.datacenters = (
         source.properties as VMwareProperties
       ).datacenters;
+      formikInitialValues.diskLibrary =
+        (source.properties as VMwareProperties).disk_library ?? "openvddk";
+      formikInitialValues.diskTransport =
+        (source.properties as VMwareProperties).transports?.join(",") ??
+        "nbdssl";
     }
 
     if (source.source_type == SourceType.VROps) {
@@ -138,6 +165,18 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
           },
         });
       }
+
+      // The stored certificate belongs to the endpoint and to the fingerprint it was confirmed for. The trusted CA
+      // certificates are operator trust anchors that this form cannot edit, so they are always kept.
+      const storedCertificate =
+        vmware !== undefined &&
+        vmware.endpoint === values.endpoint &&
+        normalizeFingerprint(vmware.trusted_server_certificate_fingerprint) ===
+          normalizeFingerprint(values.trustedServerCertificateFingerprint)
+          ? vmware.trusted_server_certificate
+          : undefined;
+      const storedCACertificates = vmware?.trusted_server_ca_certificates;
+
       const modifiedValues = {
         name: values.name,
         source_type: values.sourceType,
@@ -152,6 +191,26 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
           sync_timeout: values.syncTimeout,
           sync_limit: values.syncLimit,
           datacenters: values.datacenters?.filter((s) => s.trim() !== ""),
+          ...(values.sourceType == SourceType.VMware && {
+            ...(storedCertificate !== undefined && {
+              trusted_server_certificate: storedCertificate,
+            }),
+            ...(storedCACertificates !== undefined && {
+              trusted_server_ca_certificates: storedCACertificates,
+            }),
+            disk_library: values.diskLibrary,
+            transports: values.diskTransport?.split(","),
+            nfc_sessions: vmware?.nfc_sessions,
+            nfc_requests_in_flight: vmware?.nfc_requests_in_flight,
+            nfc_buffer_size_64kb: vmware?.nfc_buffer_size_64kb,
+            nfc_buffer_count: vmware?.nfc_buffer_count,
+            nfc_read_ahead_kb: vmware?.nfc_read_ahead_kb,
+            nfc_read_ahead_depth: vmware?.nfc_read_ahead_depth,
+            host_nfc_memory_limit_mib: vmware?.host_nfc_memory_limit_mib,
+            ...(values.hostSessionLimit === "" || values.hostSessionLimit === 0
+              ? {}
+              : { host_session_limit: values.hostSessionLimit }),
+          }),
         },
       };
 
@@ -367,6 +426,79 @@ const SourceForm: FC<Props> = ({ source, onSubmit }) => {
                         !!formik.errors.syncLimit && formik.touched.syncLimit
                       }
                     />
+                  </Form.Group>
+                  <Form.Group className="mb-3" controlId="hostSessionLimit">
+                    <Form.Label>Host session limit</Form.Label>
+                    <Form.Control
+                      type="number"
+                      name="hostSessionLimit"
+                      min={-1}
+                      step={1}
+                      value={formik.values.hostSessionLimit}
+                      disabled={formik.isSubmitting}
+                      onChange={(event) => {
+                        const raw = event.target.value;
+                        formik.setFieldValue(
+                          "hostSessionLimit",
+                          raw === "" ? "" : Number(raw),
+                        );
+                      }}
+                      onBlur={formik.handleBlur}
+                      isInvalid={
+                        !!formik.errors.hostSessionLimit &&
+                        formik.touched.hostSessionLimit
+                      }
+                    />
+                    <Form.Control.Feedback type="invalid">
+                      {formik.errors.hostSessionLimit}
+                    </Form.Control.Feedback>
+                    <Form.Text>
+                      Maximum number of NFC sessions per ESXi host. Leave blank
+                      or enter 0 to use the default (16). Enter -1 for no limit.
+                    </Form.Text>
+                  </Form.Group>
+                  <Form.Group className="mb-3" controlId="diskLibrary">
+                    <Form.Label>Disk library</Form.Label>
+                    <Form.Select
+                      name="diskLibrary"
+                      value={formik.values.diskLibrary}
+                      disabled={formik.isSubmitting}
+                      onChange={formik.handleChange}
+                      onBlur={formik.handleBlur}
+                    >
+                      <option value="openvddk">OpenVDDK (built in)</option>
+                      <option value="vmware">
+                        VMware VDDK (needs the VMware SDK artifact)
+                      </option>
+                    </Form.Select>
+                    <Form.Text>
+                      Applies to new migrations. Queued migrations keep their
+                      library.
+                    </Form.Text>
+                  </Form.Group>
+                  <Form.Group className="mb-3" controlId="diskTransport">
+                    <Form.Label>Disk transport</Form.Label>
+                    <Form.Select
+                      name="diskTransport"
+                      value={formik.values.diskTransport}
+                      disabled={formik.isSubmitting}
+                      onChange={formik.handleChange}
+                      onBlur={formik.handleBlur}
+                    >
+                      <option value="nbdssl">NBDSSL only (default)</option>
+                      <option value="nbdssl,nbd">
+                        Prefer NBDSSL, allow NBD
+                      </option>
+                      <option value="nbd">NBD only</option>
+                    </Form.Select>
+                    {(formik.values.diskTransport == "nbdssl,nbd" ||
+                      formik.values.diskTransport == "nbd") && (
+                      <div className="alert alert-warning mt-2" role="alert">
+                        Warning: NBD transfers disk data in clear text. Anyone
+                        able to observe the connection may read the disk
+                        contents.
+                      </div>
+                    )}
                   </Form.Group>
                   <Form.Group className="mb-3" controlId="datacenters">
                     <Form.Label>Datacenters</Form.Label>

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/FuturFusion/migration-manager/internal/acme"
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
@@ -55,6 +57,7 @@ var systemSettingsCmd = APIEndpoint{
 var systemCertificateCmd = APIEndpoint{
 	Path: "system/certificate",
 
+	Get:  APIEndpointAction{Handler: systemCertificateGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView)},
 	Post: APIEndpointAction{Handler: systemCertificateUpdate, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit)},
 }
 
@@ -149,9 +152,15 @@ func systemBackupPost(d *Daemon, r *http.Request) response.Response {
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func systemRestorePost(d *Daemon, r *http.Request) response.Response {
+	return systemRestorePostWithRestart(d, r, sys.ReplaceDaemon)
+}
+
+func systemRestorePostWithRestart(d *Daemon, r *http.Request, replaceDaemon func() error) response.Response {
 	queue, err := d.queue.GetAll(r.Context())
 	if err != nil {
 		return response.SmartError(err)
@@ -160,6 +169,16 @@ func systemRestorePost(d *Daemon, r *http.Request) response.Response {
 	for _, q := range queue {
 		if q.MigrationStatus != api.MIGRATIONSTATUS_FINISHED && q.MigrationStatus != api.MIGRATIONSTATUS_ERROR && q.MigrationStatus != api.MIGRATIONSTATUS_CANCELED {
 			return response.SmartError(fmt.Errorf("Unable to perform backup restore, queue entries are still migrating"))
+		}
+
+		// Replacing the live database would discard duties even on terminal entries.
+		err = q.CheckObligations()
+		if err == nil && q.WorkerRecoverySince.Valid {
+			err = fmt.Errorf("Instance %q: %s: %w", q.InstanceUUID, migration.SourceRecoveryPending, migration.ErrOperationNotPermitted)
+		}
+
+		if err != nil {
+			return response.SmartError(fmt.Errorf("Unable to perform backup restore: %w", err))
 		}
 	}
 
@@ -174,7 +193,7 @@ func systemRestorePost(d *Daemon, r *http.Request) response.Response {
 		restoreLock.Lock()
 		defer restoreLock.Unlock()
 		slog.Info("Restarting daemon to initiate restore from backup")
-		err := sys.ReplaceDaemon()
+		err := replaceDaemon()
 		if err != nil {
 			slog.Error("Failed restarting daemon", slog.Any("error", err))
 		}
@@ -273,12 +292,9 @@ func systemSettingsPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	newConfig := d.config
-	newConfig.Settings = cfg
-
-	err = d.ReloadConfig(false, newConfig)
+	err = d.updateConfig(r.Context(), false, func(c *api.SystemConfig) { c.Settings = cfg })
 	if err != nil {
-		return response.SmartError(err)
+		return systemWriteResponse(err)
 	}
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewSystemSettingsEvent(event.SystemSettingsModified, r, d.config.Settings))
@@ -357,20 +373,9 @@ func systemNetworkGet(d *Daemon, r *http.Request) response.Response {
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func systemNetworkPut(d *Daemon, r *http.Request) response.Response {
-	entries, err := d.queue.GetAll(r.Context())
+	err := d.checkNoActiveMigration(r.Context())
 	if err != nil {
-		return response.SmartError(err)
-	}
-
-	runningEntries := migration.QueueEntries{}
-	for _, e := range entries {
-		if e.MigrationStatus != api.MIGRATIONSTATUS_FINISHED && e.MigrationStatus != api.MIGRATIONSTATUS_ERROR {
-			runningEntries = append(runningEntries, e)
-		}
-	}
-
-	if len(runningEntries) > 0 {
-		return response.PreconditionFailed(fmt.Errorf("Unable to update server config, active migration in progress"))
+		return systemWriteResponse(err)
 	}
 
 	var cfg api.SystemNetwork
@@ -379,12 +384,9 @@ func systemNetworkPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	newConfig := d.config
-	newConfig.Network = cfg
-
-	err = d.ReloadConfig(false, newConfig)
+	err = d.updateConfig(r.Context(), true, func(c *api.SystemConfig) { c.Network = cfg })
 	if err != nil {
-		return response.SmartError(err)
+		return systemWriteResponse(err)
 	}
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewSystemNetworkEvent(event.SystemNetworkModified, r, d.config.Network))
@@ -463,20 +465,9 @@ func systemSecurityGet(d *Daemon, r *http.Request) response.Response {
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func systemSecurityPut(d *Daemon, r *http.Request) response.Response {
-	entries, err := d.queue.GetAll(r.Context())
+	err := d.checkNoActiveMigration(r.Context())
 	if err != nil {
-		return response.SmartError(err)
-	}
-
-	runningEntries := migration.QueueEntries{}
-	for _, e := range entries {
-		if e.MigrationStatus != api.MIGRATIONSTATUS_FINISHED && e.MigrationStatus != api.MIGRATIONSTATUS_ERROR {
-			runningEntries = append(runningEntries, e)
-		}
-	}
-
-	if len(runningEntries) > 0 {
-		return response.PreconditionFailed(fmt.Errorf("Unable to update server config, active migration in progress"))
+		return systemWriteResponse(err)
 	}
 
 	var cfg api.SystemSecurity
@@ -485,17 +476,63 @@ func systemSecurityPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	newConfig := d.config
-	newConfig.Security = cfg
-
-	err = d.ReloadConfig(false, newConfig)
+	err = d.updateConfig(r.Context(), true, func(c *api.SystemConfig) { c.Security = cfg })
 	if err != nil {
-		return response.SmartError(err)
+		return systemWriteResponse(err)
 	}
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewSystemSecurityEvent(event.SystemSecurityModified, r, d.config.Security))
 
 	return response.EmptySyncResponse
+}
+
+// swagger:operation GET /1.0/system/certificate system_certificate system_certificate_get
+//
+//	Get the system certificate status
+//
+//	Returns the expiry of the served server certificate, whether the ACME configuration is complete, and the last
+//	completed renewal check since the daemon started. Reading it does not start a renewal.
+//
+//	---
+//	produces:
+//	  - application/json
+//	responses:
+//	  "200":
+//	    description: System certificate status
+//	    schema:
+//	      type: object
+//	      description: Sync response
+//	      properties:
+//	        type:
+//	          type: string
+//	          description: Response type
+//	          example: sync
+//	        status:
+//	          type: string
+//	          description: Status description
+//	          example: Success
+//	        status_code:
+//	          type: integer
+//	          description: Status code
+//	          example: 200
+//	        metadata:
+//	          $ref: "#/definitions/SystemCertificateStatus"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "500":
+//	    $ref: "#/responses/InternalServerError"
+func systemCertificateGet(d *Daemon, r *http.Request) response.Response {
+	d.configLock.Lock()
+	acmeCfg := d.config.Security.ACME
+	d.configLock.Unlock()
+
+	status := api.SystemCertificateStatus{
+		ExpiresAt:      d.servedCertificateNotAfter(),
+		ACMEConfigured: acme.IsConfigured(acmeCfg),
+		LastCheck:      d.lastCertificateRenewalCheckSnapshot(),
+	}
+
+	return response.SyncResponse(true, status)
 }
 
 // swagger:operation POST /1.0/system/certificate system_certificate system_certificate_post
@@ -528,20 +565,9 @@ func systemSecurityPut(d *Daemon, r *http.Request) response.Response {
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func systemCertificateUpdate(d *Daemon, r *http.Request) response.Response {
-	entries, err := d.queue.GetAll(r.Context())
+	err := d.checkNoActiveMigration(r.Context())
 	if err != nil {
-		return response.SmartError(err)
-	}
-
-	runningEntries := migration.QueueEntries{}
-	for _, e := range entries {
-		if e.MigrationStatus != api.MIGRATIONSTATUS_FINISHED && e.MigrationStatus != api.MIGRATIONSTATUS_ERROR {
-			runningEntries = append(runningEntries, e)
-		}
-	}
-
-	if len(runningEntries) > 0 {
-		return response.PreconditionFailed(fmt.Errorf("Unable to update server config, active migration in progress"))
+		return systemWriteResponse(err)
 	}
 
 	var cfg api.SystemCertificatePost
@@ -550,12 +576,21 @@ func systemCertificateUpdate(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	err = d.updateServerCert(cfg)
+	err = d.updateServerCert(r.Context(), cfg)
 	if err != nil {
-		return response.SmartError(err)
+		return systemWriteResponse(err)
 	}
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewSystemCertificatePostEvent(event.SystemCertificateModified, r, api.SystemCertificatePost{}))
 
 	return response.EmptySyncResponse
+}
+
+// systemWriteResponse maps an error of a change of the server configuration or certificate to a response.
+func systemWriteResponse(err error) response.Response {
+	if errors.Is(err, errActiveMigration) {
+		return response.PreconditionFailed(err)
+	}
+
+	return response.SmartError(err)
 }

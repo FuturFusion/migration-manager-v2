@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -261,15 +262,22 @@ func TestLogWebhook(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Logf("\n\nTEST %02d: %s\n\n", i, tc.name)
-			timeCtx, timeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			// The case waits until the expected requests arrived (at most 10 s, so a loaded machine does not fail it),
+			// then a quiet window checks that no unexpected request follows.
+			timeCtx, timeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer timeCancel()
 			ctx, cancel := context.WithCancelCause(timeCtx)
 			defer cancel(context.Canceled)
 
+			var mu sync.Mutex
 			numReqs := 0
 			errs := []error{}
 			events := []api.Event{}
+			reached := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+
 				numReqs++
 
 				if r.URL.Path != "/test" || r.Method != http.MethodPost {
@@ -298,8 +306,8 @@ func TestLogWebhook(t *testing.T) {
 				events = append(events, e)
 
 				w.WriteHeader(http.StatusOK)
-				if numReqs == 2 {
-					cancel(context.Canceled)
+				if numReqs == tc.numReqs {
+					close(reached)
 				}
 			}))
 			defer server.Close()
@@ -332,15 +340,19 @@ func TestLogWebhook(t *testing.T) {
 			handler.SendLifecycle(context.Background(), event.NewMigrationEvent(event.MigrationCreated, tc.instanceData, tc.queueData))
 			tc.sendLog(log)("TEST", slog.Any("key", "val"), slog.Any("key2", "val2"))
 
-			<-ctx.Done()
-			require.Error(t, ctx.Err())
-			if ctx.Err() != nil {
-				if tc.numReqs != 2 {
-					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-				} else {
-					require.ErrorIs(t, ctx.Err(), context.Canceled)
+			if tc.numReqs > 0 {
+				select {
+				case <-reached:
+				case <-ctx.Done():
+					require.NoError(t, context.Cause(ctx), "the expected requests did not arrive")
 				}
 			}
+
+			// Quiet window: an unexpected extra request must not arrive.
+			time.Sleep(100 * time.Millisecond)
+
+			mu.Lock()
+			defer mu.Unlock()
 
 			for _, err := range errs {
 				require.Fail(t, err.Error())

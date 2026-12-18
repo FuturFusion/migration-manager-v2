@@ -140,6 +140,14 @@ func (c *cmdTargetAdd) Run(cmd *cobra.Command, args []string) error {
 
 		incusProperties.CreateLimit = int(createLimit)
 
+		var workerLookahead int64
+		workerLookahead, err = c.global.Asker.AskInt(fmt.Sprintf("How many spare migration workers can be created before an import place is free? [default=%d]: ", workerLookahead), 0, 1024, strconv.Itoa(int(workerLookahead)), nil)
+		if err != nil {
+			return err
+		}
+
+		incusProperties.WorkerLookahead = int(workerLookahead)
+
 		connTimeout, err := c.global.Asker.AskString(fmt.Sprintf("Specify the timeout for connecting to the target [default=%s]: ", (5*time.Minute).String()), (5 * time.Minute).String(), validate.IsAny)
 		if err != nil {
 			return err
@@ -408,6 +416,14 @@ func (c *cmdTargetUpdate) Run(cmd *cobra.Command, args []string) error {
 		}
 
 		incusProperties.CreateLimit = int(createLimit)
+
+		workerLookahead := int64(incusProperties.WorkerLookahead)
+		workerLookahead, err = c.global.Asker.AskInt(fmt.Sprintf("How many spare migration workers can be created before an import place is free? [default=%d]: ", workerLookahead), 0, 1024, strconv.Itoa(int(workerLookahead)), nil)
+		if err != nil {
+			return err
+		}
+
+		incusProperties.WorkerLookahead = int(workerLookahead)
 
 		connTimeout, err := c.global.Asker.AskString(fmt.Sprintf("Specify the timeout for connecting to the target [default=%s]: ", incusProperties.ConnectionTimeout.String()), incusProperties.ConnectionTimeout.String(), validate.IsAny)
 		if err != nil {

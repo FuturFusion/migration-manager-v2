@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	incusTLS "github.com/lxc/incus/v7/shared/tls"
@@ -30,6 +31,11 @@ type SystemSettings struct {
 
 	// Additional logging targets.
 	LogTargets []SystemSettingsLog `json:"log_targets" yaml:"log_targets"`
+
+	// Whether the ranked dispatch of disk copies and the creation holds are disabled. With true, a disk copy is checked
+	// against the import limits and the host caps only, in the order in which the workers poll, as before the planner.
+	// Example: false
+	DisableRankedDispatch bool `json:"disable_ranked_dispatch" yaml:"disable_ranked_dispatch"`
 }
 
 type (
@@ -190,10 +196,12 @@ type SystemSecurityOIDC struct {
 	// Scopes to be requested.
 	Scope string `json:"scopes"    yaml:"scopes"`
 
-	// Audience the OIDC tokens should be verified against.
+	// Audience that OIDC access tokens must contain in their "aud" claim. Required when OIDC is enabled: without
+	// it, OIDC users are refused.
 	Audience string `json:"audience"  yaml:"audience"`
 
-	// Claim which should be used to identify the user or subject.
+	// Claim which should be used to identify the user. Empty means the token subject ("sub").
+	// The claim must be unique per user and must not be editable by the user.
 	Claim string `json:"claim"     yaml:"claim"`
 }
 
@@ -272,6 +280,59 @@ type SystemCertificatePost struct {
 	// The new certificate key (X509 PEM encoded) for the system (server key).
 	// Example: X509 PEM certificate key
 	Key string `json:"key,omitempty" yaml:"key,omitempty"`
+}
+
+// SystemCertificateRenewalResult is the result of a renewal check of the server certificate. A result of a failed stage
+// includes a cancellation at that stage.
+type SystemCertificateRenewalResult string
+
+const (
+	// CertificateRenewalNotConfigured means that the ACME configuration was incomplete.
+	CertificateRenewalNotConfigured SystemCertificateRenewalResult = "not_configured"
+
+	// CertificateRenewalNotDue means that the certificate update returned no new certificate.
+	CertificateRenewalNotDue SystemCertificateRenewalResult = "not_due"
+
+	// CertificateRenewalBlockedActiveMigrations means that a migration queue entry prevented the renewal.
+	CertificateRenewalBlockedActiveMigrations SystemCertificateRenewalResult = "blocked_active_migrations"
+
+	// CertificateRenewalQueueCheckFailed means that a check of the migration queue failed.
+	CertificateRenewalQueueCheckFailed SystemCertificateRenewalResult = "queue_check_failed"
+
+	// CertificateRenewalCertificateUpdateFailed means that the preparation or the acquisition of a certificate failed.
+	CertificateRenewalCertificateUpdateFailed SystemCertificateRenewalResult = "certificate_update_failed"
+
+	// CertificateRenewalInstallFailed means that the installation was canceled before it started or failed.
+	CertificateRenewalInstallFailed SystemCertificateRenewalResult = "install_failed"
+
+	// CertificateRenewalRenewed means that the new certificate was installed.
+	CertificateRenewalRenewed SystemCertificateRenewalResult = "renewed"
+)
+
+// SystemCertificateRenewalCheck is a completed renewal check of the server certificate, a skipped or failed one too.
+//
+// swagger:model
+type SystemCertificateRenewalCheck struct {
+	// Completion time of the check, in UTC.
+	CompletedAt time.Time `json:"completed_at" yaml:"completed_at"`
+
+	// Result of the check.
+	Result SystemCertificateRenewalResult `json:"result" yaml:"result"`
+}
+
+// SystemCertificateStatus is the current server certificate and the last renewal check.
+//
+// swagger:model
+type SystemCertificateStatus struct {
+	// Expiry of the served server certificate, in UTC; null when it is unknown.
+	ExpiresAt *time.Time `json:"expires_at" yaml:"expires_at"`
+
+	// Whether the ACME configuration is complete. It does not mean that ACME works.
+	ACMEConfigured bool `json:"acme_configured" yaml:"acme_configured"`
+
+	// Last completed renewal check since the daemon started, or null when none completed yet. It is history: it can
+	// refer to an earlier certificate or ACME configuration.
+	LastCheck *SystemCertificateRenewalCheck `json:"last_check" yaml:"last_check"`
 }
 
 // SystemBackupPost represents configuration for creating a system backup.

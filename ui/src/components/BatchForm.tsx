@@ -11,7 +11,11 @@ import BatchConstraintsWidget from "components/BatchConstraintsWidget";
 import MigrationNetworkWidget from "components/MigrationNetworkWidget";
 import MigrationWindowsWidget from "components/MigrationWindowsWidget";
 import { Batch, BatchFormValues, MigrationWindow } from "types/batch";
-import { useDebounce } from "util/batch";
+import {
+  coldMigrationWarning,
+  existingSnapshotsWarning,
+  useDebounce,
+} from "util/batch";
 import { formatDate } from "util/date";
 
 interface Props {
@@ -23,6 +27,23 @@ type SectionState = {
   placement: boolean;
   settings: boolean;
 };
+
+const topupFields = [
+  {
+    name: "precutover_topup_max_passes",
+    label: "Maximum top-up passes",
+    help: "0 uses the default of 2 passes.",
+  },
+  {
+    name: "precutover_topup_converged_bytes",
+    label: "Convergence threshold (bytes)",
+    help: "A pass that changes fewer bytes ends the top-up early. 0 uses the default of 2 GiB.",
+  },
+] as const;
+
+// Formik represents a cleared number input as an empty string.
+const topupNumber = (value: number | "" | undefined) =>
+  value === "" || value === undefined ? 0 : value;
 
 const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
   const {
@@ -109,6 +130,22 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
       delete errors.migration_windows;
     }
 
+    for (const { name } of topupFields) {
+      const value = topupNumber(values.config[name]);
+      if (!Number.isSafeInteger(value) || value < 0) {
+        const message = `Use an integer from 0 to ${Number.MAX_SAFE_INTEGER}.`;
+        errors.config ??= {};
+        errors.config[name] =
+          values.config.precutover_topup === "bounded"
+            ? message
+            : `Select Bounded to edit this value. ${message}`;
+      }
+    }
+
+    if (errors.config && !isSectionVisible.settings) {
+      setIsSectionVisible((sections) => ({ ...sections, settings: true }));
+    }
+
     return errors;
   };
 
@@ -124,6 +161,7 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
         allow_unknown_os: false,
         allow_no_ipv4: false,
         allow_no_background_import: false,
+        allow_existing_snapshots: false,
       },
       incus_agent: null,
       post_migration_retries: 5,
@@ -131,6 +169,7 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
       rerun_scriptlets: false,
       background_sync_interval: "10m",
       final_background_sync_limit: "10m",
+      allow_full_copy_at_finalize: false,
     },
     defaults: {
       placement: {
@@ -151,6 +190,7 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
       end: formatDate(item.end?.toString()),
       lockout: formatDate(item.lockout?.toString()),
       config: {
+        ...item.config,
         capacity: item.config?.capacity,
       },
     }));
@@ -163,7 +203,9 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
       migration_windows: migrationWindows,
       constraints: batch.constraints,
       config: {
+        ...batch.config,
         instance_restriction_overrides: {
+          ...batch.config.instance_restriction_overrides,
           allow_unknown_os:
             batch.config.instance_restriction_overrides.allow_unknown_os,
           allow_no_ipv4:
@@ -171,6 +213,9 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
           allow_no_background_import:
             batch.config.instance_restriction_overrides
               .allow_no_background_import,
+          allow_existing_snapshots:
+            batch.config.instance_restriction_overrides
+              .allow_existing_snapshots,
         },
         incus_agent: batch.config.incus_agent ?? null,
         post_migration_retries: batch.config.post_migration_retries,
@@ -178,9 +223,13 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
         rerun_scriptlets: batch.config.rerun_scriptlets,
         background_sync_interval: batch.config.background_sync_interval,
         final_background_sync_limit: batch.config.final_background_sync_limit,
+        allow_full_copy_at_finalize:
+          batch.config.allow_full_copy_at_finalize ?? false,
       },
       defaults: {
+        ...batch.defaults,
         placement: {
+          ...batch.defaults.placement,
           storage_pool: batch.defaults.placement.storage_pool,
           target: batch.defaults.placement.target,
           target_project: batch.defaults.placement.target_project,
@@ -223,8 +272,16 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
         };
       });
 
+      const config = { ...values.config };
+      for (const { name } of topupFields) {
+        if (name in config) {
+          config[name] = topupNumber(config[name]);
+        }
+      }
+
       const modifiedValues = {
         ...values,
+        config,
         defaults: {
           ...values.defaults,
           placement: {
@@ -552,7 +609,101 @@ const BatchForm: FC<Props> = ({ batch, onSubmit }) => {
                     <option value="false">no</option>
                     <option value="true">yes</option>
                   </Form.Select>
+                  <Form.Text>{coldMigrationWarning}</Form.Text>
                 </Form.Group>
+                <Form.Group
+                  className="mb-3"
+                  controlId="allow_existing_snapshots"
+                >
+                  <Form.Label>Allow existing snapshots</Form.Label>
+                  <Form.Select
+                    name="config.instance_restriction_overrides.allow_existing_snapshots"
+                    value={
+                      formik.values.config.instance_restriction_overrides
+                        .allow_existing_snapshots
+                        ? "true"
+                        : "false"
+                    }
+                    onChange={(e) =>
+                      formik.setFieldValue(
+                        "config.instance_restriction_overrides.allow_existing_snapshots",
+                        e.target.value === "true",
+                      )
+                    }
+                    onBlur={formik.handleBlur}
+                  >
+                    <option value="false">no</option>
+                    <option value="true">yes</option>
+                  </Form.Select>
+                  <Form.Text>{existingSnapshotsWarning}</Form.Text>
+                </Form.Group>
+                <Form.Group
+                  className="mb-3"
+                  controlId="allow_full_copy_at_finalize"
+                >
+                  <Form.Label>Allow full copy at finalize</Form.Label>
+                  <Form.Select
+                    name="config.allow_full_copy_at_finalize"
+                    value={
+                      formik.values.config.allow_full_copy_at_finalize
+                        ? "true"
+                        : "false"
+                    }
+                    onChange={(e) =>
+                      formik.setFieldValue(
+                        "config.allow_full_copy_at_finalize",
+                        e.target.value === "true",
+                      )
+                    }
+                    onBlur={formik.handleBlur}
+                  >
+                    <option value="false">no</option>
+                    <option value="true">yes</option>
+                  </Form.Select>
+                  <Form.Text>
+                    With yes, the final import can copy a disk in full while the
+                    source VM is powered off. This can keep the source VM off
+                    for hours.
+                  </Form.Text>
+                </Form.Group>
+                <Form.Group className="mb-3" controlId="precutover_topup">
+                  <Form.Label>Pre-cutover top-up</Form.Label>
+                  <Form.Select
+                    name="config.precutover_topup"
+                    value={formik.values.config.precutover_topup || "off"}
+                    onChange={formik.handleChange}
+                    onBlur={formik.handleBlur}
+                  >
+                    <option value="off">Off</option>
+                    <option value="bounded">Bounded</option>
+                  </Form.Select>
+                  <Form.Text>
+                    Bounded runs extra background passes before the cutover of a
+                    batch without migration windows.
+                  </Form.Text>
+                </Form.Group>
+                {topupFields.map(({ name, label, help }) => (
+                  <Form.Group className="mb-3" controlId={name} key={name}>
+                    <Form.Label>{label}</Form.Label>
+                    <Form.Control
+                      type="number"
+                      min={0}
+                      step={1}
+                      name={`config.${name}`}
+                      value={formik.values.config[name] ?? 0}
+                      disabled={
+                        formik.values.config.precutover_topup !== "bounded"
+                      }
+                      onChange={formik.handleChange}
+                      onBlur={formik.handleBlur}
+                      isInvalid={!!formik.errors.config?.[name]}
+                    />
+                    <Form.Control.Feedback type="invalid">
+                      {formik.errors.config?.[name]}
+                    </Form.Control.Feedback>
+                    <Form.Text>{help}</Form.Text>
+                  </Form.Group>
+                ))}
                 <Form.Group className="mb-3" controlId="post_migration_retries">
                   <Form.Label>Post migration retries</Form.Label>
                   <Form.Control

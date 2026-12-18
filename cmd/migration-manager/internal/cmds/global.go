@@ -385,6 +385,26 @@ func responseToStruct(response *incusAPI.Response, targetStruct any) error {
 	return json.Unmarshal(response.Metadata, &targetStruct)
 }
 
+func printRestoreResult(cmd *cobra.Command, resp *incusAPI.Response, completed string) error {
+	var result struct {
+		State   string `json:"state"`
+		Message string `json:"message"`
+	}
+
+	err := responseToStruct(resp, &result)
+	if err != nil {
+		return err
+	}
+
+	if result.State == "settling" {
+		cmd.Println(result.Message)
+	} else {
+		cmd.Print(completed)
+	}
+
+	return nil
+}
+
 func getHTTPSClient(serverCert *x509.Certificate, certInfo *localtls.CertInfo) *http.Client {
 	cert := tls.Certificate{}
 

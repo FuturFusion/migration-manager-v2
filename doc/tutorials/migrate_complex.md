@@ -300,6 +300,7 @@ We can create some batches with more complex parameters. Here we will create two
             allow_unknown_os: false
             allow_no_ipv4: false
             allow_no_background_import: false
+            allow_existing_snapshots: false
         background_sync_interval: 1h
         final_background_sync_limit: 1h
 
@@ -311,7 +312,7 @@ We can create some batches with more complex parameters. Here we will create two
    - Match all instances with background import enabled
    - If they are from source `esxi01`, then migrate them one at a time
    - Migrate instances to target `incus01` and place all volumes greater than 100G on storage pool `pool02`
-   - Top-up background imports every 30 minutes, with 1 final sync 10 minutes before the final migration begins
+   - Allow a top-up only if at least 30 minutes have passed since the last successful background copy finished and at least 10 minutes remain before the window starts
 
 `````{tabs}
 
@@ -363,6 +364,7 @@ We can create some batches with more complex parameters. Here we will create two
             allow_unknown_os: false
             allow_no_ipv4: false
             allow_no_background_import: false
+            allow_existing_snapshots: false
         background_sync_interval: 30m
         final_background_sync_limit: 10m
 
@@ -444,6 +446,10 @@ Starting `batch01` first will make it claim `Ubuntu 2404` and `Cent OS 9 UEFI`:
 While we did override the OS version for `Ubuntu 2404`, without a guest agent it has no IP address reported. So we can edit the batch to allow unknown IPv4 addresses
 Additionally, from earlier, we know `Debian Bookworm` did not have background import enabled, so we can override that too:
 
+```{warning}
+VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
+```
+
 `````{tabs}
 
 ````{group-tab} Web interface
@@ -486,6 +492,7 @@ Additionally, from earlier, we know `Debian Bookworm` did not have background im
             allow_unknown_os: false
             allow_no_ipv4: true               # Set this to true to allow 'Ubuntu 2404' to migrate
             allow_no_background_import: true  # set this to true to allow 'Debian Bookworm' to migrate
+            allow_existing_snapshots: false
         background_sync_interval: 1h
         final_background_sync_limit: 1h
 

@@ -2,6 +2,7 @@ package acme
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lxc/incus/v7/shared/tls"
 	"github.com/lxc/incus/v7/shared/validate"
@@ -94,10 +96,39 @@ func ACMEConfigChanged(oldCfg, newCfg api.SystemSecurityACME) bool {
 	return false
 }
 
+// challengeTimeout is the deadline of one ACME challenge, both lego runs included.
+const challengeTimeout = 10 * time.Minute
+
+// challengeRunner runs an ACME challenge in dir and returns the new certificate.
+type challengeRunner func(ctx context.Context, dir string, cfg api.SystemSecurityACME) (*api.SystemCertificatePost, error)
+
+// IsConfigured reports whether all required ACME settings are present.
+func IsConfigured(cfg api.SystemSecurityACME) bool {
+	return cfg.Domain != "" && cfg.Email != "" && cfg.CAURL != "" && cfg.AgreeTOS
+}
+
 // UpdateCertificate updates the certificate.
 func UpdateCertificate(ctx context.Context, filesystem *sys.OS, cfg api.SystemSecurityACME, force bool) (*api.SystemCertificatePost, error) {
+	return updateCertificate(ctx, filesystem, cfg, force, runACMEChallenge)
+}
+
+// runACMEChallenge runs the ACME challenge with lego.
+func runACMEChallenge(ctx context.Context, dir string, cfg api.SystemSecurityACME) (*api.SystemCertificatePost, error) {
+	certBytes, keyBytes, err := tls.RunACMEChallenge(ctx, dir, cfg.CAURL, cfg.Domain, cfg.Email, string(cfg.Challenge), cfg.Provider, cfg.Address, "", "", "", cfg.ProviderResolvers, cfg.ProviderEnvironment)
+	if err != nil {
+		return nil, err
+	}
+
+	return &api.SystemCertificatePost{
+		Cert: string(certBytes),
+		Key:  string(keyBytes),
+	}, nil
+}
+
+// updateCertificate is UpdateCertificate with the challenge runner. The challenge has a deadline of challengeTimeout.
+func updateCertificate(ctx context.Context, filesystem *sys.OS, cfg api.SystemSecurityACME, force bool, run challengeRunner) (*api.SystemCertificatePost, error) {
 	log := slog.With(slog.String("domain", cfg.Domain), slog.String("ca_url", cfg.CAURL), slog.String("challenge", string(cfg.Challenge)))
-	if cfg.Domain == "" || cfg.Email == "" || cfg.CAURL == "" || !cfg.AgreeTOS {
+	if !IsConfigured(cfg) {
 		return nil, nil
 	}
 
@@ -150,13 +181,24 @@ func UpdateCertificate(ctx context.Context, filesystem *sys.OS, cfg api.SystemSe
 		}
 	}()
 
-	certBytes, keyBytes, err := tls.RunACMEChallenge(ctx, dir, cfg.CAURL, cfg.Domain, cfg.Email, string(cfg.Challenge), cfg.Provider, cfg.Address, "", "", "", cfg.ProviderResolvers, cfg.ProviderEnvironment)
+	challengeCtx, cancel := context.WithTimeout(ctx, challengeTimeout)
+	defer cancel()
+
+	newCert, err := run(challengeCtx, dir, cfg)
+	ctxErr := challengeCtx.Err()
 	if err != nil {
+		// A killed lego does not say why: name the deadline or the cancel.
+		if ctxErr != nil && !errors.Is(err, ctxErr) {
+			return nil, fmt.Errorf("%w: %w", err, ctxErr)
+		}
+
 		return nil, err
 	}
 
-	return &api.SystemCertificatePost{
-		Cert: string(certBytes),
-		Key:  string(keyBytes),
-	}, nil
+	// A certificate that arrives after the deadline or a cancel does not count.
+	if ctxErr != nil {
+		return nil, fmt.Errorf("ACME challenge: %w", ctxErr)
+	}
+
+	return newCert, nil
 }

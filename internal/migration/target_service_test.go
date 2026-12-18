@@ -125,6 +125,9 @@ func TestTargetService_Create(t *testing.T) {
 					ConnectFunc: func(ctx context.Context) error {
 						return nil
 					},
+					DisconnectFunc: func(ctx context.Context) error {
+						return nil
+					},
 					DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
 						return api.EXTERNALCONNECTIVITYSTATUS_OK, nil
 					},
@@ -152,6 +155,100 @@ func TestTargetService_Create(t *testing.T) {
 			tc.repoCreateTarget.EndpointFunc = nil
 
 			require.Equal(t, tc.repoCreateTarget, target)
+		})
+	}
+}
+
+func TestTargetService_ConnectivityRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cached      bool
+		basic       api.ExternalConnectivityStatus
+		waiting     bool
+		connectErr  error
+		wantStatus  api.ExternalConnectivityStatus
+		connects    int
+		disconnects int
+	}{
+		{
+			name:        "disconnect error preserves success",
+			basic:       api.EXTERNALCONNECTIVITYSTATUS_OK,
+			wantStatus:  api.EXTERNALCONNECTIVITYSTATUS_OK,
+			connects:    1,
+			disconnects: 1,
+		},
+		{
+			name:       "failed authentication",
+			basic:      api.EXTERNALCONNECTIVITYSTATUS_OK,
+			connectErr: boom.Error,
+			wantStatus: api.MapExternalConnectivityStatusToStatus(boom.Error),
+			connects:   1,
+		},
+		{
+			name:       "already connected",
+			cached:     true,
+			wantStatus: api.EXTERNALCONNECTIVITYSTATUS_OK,
+		},
+		{
+			name:       "confirm fingerprint",
+			basic:      api.EXTERNALCONNECTIVITYSTATUS_TLS_CONFIRM_FINGERPRINT,
+			wantStatus: api.EXTERNALCONNECTIVITYSTATUS_TLS_CONFIRM_FINGERPRINT,
+		},
+		{
+			name:       "basic check failed",
+			basic:      api.EXTERNALCONNECTIVITYSTATUS_UNKNOWN,
+			wantStatus: api.EXTERNALCONNECTIVITYSTATUS_UNKNOWN,
+		},
+		{
+			name:       "waiting for OIDC",
+			basic:      api.EXTERNALCONNECTIVITYSTATUS_OK,
+			waiting:    true,
+			wantStatus: api.EXTERNALCONNECTIVITYSTATUS_WAITING_OIDC,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var connected context.Context
+			endpoint := &endpointMock.TargetEndpointMock{
+				DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
+					return tc.basic, nil
+				},
+				IsWaitingForOIDCTokensFunc: func() bool { return tc.waiting },
+				ConnectFunc: func(ctx context.Context) error {
+					connected = ctx
+					return tc.connectErr
+				},
+				DisconnectFunc: func(ctx context.Context) error {
+					require.Same(t, connected, ctx)
+					require.NoError(t, ctx.Err())
+					return boom.Error
+				},
+			}
+
+			tgt := migration.Target{
+				Name:       "one",
+				TargetType: api.TARGETTYPE_INCUS,
+				Properties: json.RawMessage(`{"endpoint": "endpoint.url", "connection_timeout": "10m"}`),
+				EndpointFunc: func(api.Target) (migration.TargetEndpoint, error) {
+					require.False(t, tc.cached)
+					return endpoint, nil
+				},
+			}
+
+			if tc.cached {
+				tgt.SetExternalConnectivityStatus(api.EXTERNALCONNECTIVITYSTATUS_OK)
+			}
+
+			svc := migration.NewTargetService(&mock.TargetRepoMock{
+				CreateFunc: func(context.Context, migration.Target) (int64, error) { return 1, nil },
+			})
+			got, err := svc.Create(t.Context(), tgt)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, got.GetExternalConnectivityStatus())
+			require.Len(t, endpoint.ConnectCalls(), tc.connects)
+			require.Len(t, endpoint.DisconnectCalls(), tc.disconnects)
+			if connected != nil {
+				require.ErrorIs(t, connected.Err(), context.Canceled)
+			}
 		})
 	}
 }

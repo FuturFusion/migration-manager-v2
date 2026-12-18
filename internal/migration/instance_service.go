@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lxc/incus/v7/shared/osarch"
 
 	"github.com/FuturFusion/migration-manager/internal/transaction"
 	"github.com/FuturFusion/migration-manager/internal/util"
@@ -16,16 +17,28 @@ import (
 )
 
 type instanceService struct {
-	repo InstanceRepo
+	repo    InstanceRepo
+	batches BatchRepo
 
 	now        func() time.Time
 	randomUUID func() (uuid.UUID, error)
 	retryCache *util.Cache[uuid.UUID, int]
+
+	// owners records the operations that own an instance and its queue entry.
+	owners *EntryOwners
 }
 
 var _ InstanceService = &instanceService{}
 
 type InstanceServiceOption func(s *instanceService)
+
+// WithInstanceEntryOwners makes the instance service use the shared owner registry.
+func WithInstanceEntryOwners(owners *EntryOwners, batches BatchRepo) InstanceServiceOption {
+	return func(s *instanceService) {
+		s.owners = owners
+		s.batches = batches
+	}
+}
 
 func NewInstanceService(repo InstanceRepo, opts ...InstanceServiceOption) instanceService {
 	instanceSvc := instanceService{
@@ -141,14 +154,34 @@ func (s instanceService) Update(ctx context.Context, instance *Instance, allowWh
 				return err
 			}
 
+			isActive := func(b Batch) bool {
+				return b.Status == api.BATCHSTATUS_RUNNING || b.Status == api.BATCHSTATUS_ERROR
+			}
+
+			// The snapshot rule applies only before the worker exists: the snapshots of an entry in flight do not open its record.
+			var inFlight bool
+			if slices.ContainsFunc(batches, isActive) {
+				entry, err := s.repo.GetQueueEntryByUUID(ctx, instance.UUID)
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					return err
+				}
+
+				inFlight = entry != nil && entry.IsMigrating()
+			}
+
 			// Only update instances in idle batches, or instances that are blocked.
 			if slices.ContainsFunc(batches, func(b Batch) bool {
-				if b.Status != api.BATCHSTATUS_RUNNING && b.Status != api.BATCHSTATUS_ERROR {
+				if !isActive(b) {
 					return false
 				}
 
+				overrides := b.Config.RestrictionOverrides
+				if inFlight {
+					overrides.AllowExistingSnapshots = true
+				}
+
 				// Instance is not blocked, so don't update.
-				return oldInstance.DisabledReason(b.Config.RestrictionOverrides) == nil
+				return oldInstance.DisabledReason(overrides) == nil
 			}) {
 				return fmt.Errorf("Instance %q is part of a running batch and cannot be modified: %w", oldInstance.Properties.Location, ErrOperationNotPermitted)
 			}
@@ -163,7 +196,19 @@ func (s instanceService) Update(ctx context.Context, instance *Instance, allowWh
 	return nil
 }
 
+func hasPowerOverride(o api.InstanceOverride) bool {
+	return o.StartedAfterMigration || o.StoppedAfterMigration
+}
+
 func (s instanceService) UpdateOverride(ctx context.Context, id uuid.UUID, newOverrides api.InstanceOverride) error {
+	// The architecture becomes part of worker image file names: only a known architecture name is accepted.
+	if newOverrides.Architecture != "" {
+		_, err := osarch.ArchitectureID(newOverrides.Architecture)
+		if err != nil {
+			return NewValidationErrf("Invalid instance override, architecture %q is not supported", newOverrides.Architecture)
+		}
+	}
+
 	return transaction.Do(ctx, func(ctx context.Context) error {
 		instance, err := s.repo.GetByUUID(ctx, id)
 		if err != nil {
@@ -178,6 +223,22 @@ func (s instanceService) UpdateOverride(ctx context.Context, id uuid.UUID, newOv
 		if entry == nil {
 			instance.Overrides = newOverrides
 			return s.Update(ctx, instance, false)
+		}
+
+		// Not while an operation owns the queue entry, for example a cancel that restores the source VM.
+		err = s.owners.Busy(id)
+		if err != nil {
+			return fmt.Errorf("Cannot change the overrides of instance %q: %w", instance.UUID, err)
+		}
+
+		err = entry.CheckMutation(ctx, s.batches)
+		if err != nil {
+			return err
+		}
+
+		// The worker watchdog decides about the source VM while it recovers a silent or stalled worker.
+		if entry.WorkerRecoverySince.Valid && (instance.Overrides.StartedAfterMigration != newOverrides.StartedAfterMigration || instance.Overrides.StoppedAfterMigration != newOverrides.StoppedAfterMigration) {
+			return fmt.Errorf("Cannot change the power overrides of instance %q while the recovery of its worker is not finished: %w", instance.UUID, ErrOperationNotPermitted)
 		}
 
 		oldOverrides := instance.Overrides
@@ -207,8 +268,13 @@ func (s instanceService) UpdateOverride(ctx context.Context, id uuid.UUID, newOv
 			return err
 		}
 
-		// Update the queue entry if its running state should change.
-		if (entry.Placement.Running && newOverrides.StoppedAfterMigration) || (!entry.Placement.Running && newOverrides.StartedAfterMigration) {
+		// Accepting an override also finishes an outstanding check when Running already agrees.
+		if hasPowerOverride(newOverrides) && (entry.FinalPowerCheckPending || entry.Placement.Running != newOverrides.StartedAfterMigration) {
+			if entry.FinalPowerCheckPending {
+				entry.ClearPowerCheckWait()
+				entry.FinalPowerCheckPending = false
+			}
+
 			entry.Placement.Running = newOverrides.StartedAfterMigration
 			return s.repo.UpdateQueueEntry(ctx, *entry)
 		}
@@ -304,6 +370,25 @@ func (s instanceService) DeleteByUUID(ctx context.Context, id uuid.UUID) error {
 			return err
 		}
 
+		// Not while an operation owns the instance, for example a power change on its source VM or a cancel of its queue
+		// entry. This retryable refusal comes first: the owner's operation can end the refusals below.
+		err = s.owners.Busy(id)
+		if err != nil {
+			return fmt.Errorf("Cannot delete instance %q: %w", oldInstance.Properties.Location, err)
+		}
+
+		entry, err := s.repo.GetQueueEntryByUUID(ctx, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+
+		if entry != nil {
+			err := entry.CheckMutation(ctx, s.batches)
+			if err != nil {
+				return err
+			}
+		}
+
 		batches, err := s.repo.GetBatchesByUUID(ctx, id)
 		if err != nil {
 			return err
@@ -322,6 +407,14 @@ func (s instanceService) DeleteByUUID(ctx context.Context, id uuid.UUID) error {
 			if cannotModify {
 				return fmt.Errorf("Cannot delete instance %q: Either assigned to a batch or currently migrating: %w", oldInstance.Properties.Location, ErrOperationNotPermitted)
 			}
+		}
+
+		if entry != nil && entry.IsMigrating() {
+			return fmt.Errorf("Cannot delete instance %q during migration: %w", oldInstance.Properties.Location, ErrOperationNotPermitted)
+		}
+
+		if entry != nil && entry.WorkerRecoverySince.Valid {
+			return fmt.Errorf("Cannot delete instance %q: the recovery of its worker is not finished: %w", oldInstance.Properties.Location, ErrOperationNotPermitted)
 		}
 
 		return s.repo.DeleteByUUID(ctx, id)

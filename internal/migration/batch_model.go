@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -22,6 +23,8 @@ type Batch struct {
 	Constraints []api.BatchConstraint `db:"marshal=json"`
 	Config      api.BatchConfig       `db:"marshal=json"`
 	Defaults    api.BatchDefaults     `db:"marshal=json"`
+
+	ResetSince sql.NullTime
 }
 
 // GetIncusPlacement returns a TargetPlacement for the given instance and its networks.
@@ -170,7 +173,7 @@ func (b Batch) Validate() error {
 		return NewValidationErrf("Invalid status: %v", err)
 	}
 
-	_, _, err = Instance{}.CompileIncludeExpression(b.IncludeExpression, false)
+	_, _, err = Instance{}.compileIncludeExpression(b.IncludeExpression, false, includeValidationOptions...)
 	if err != nil {
 		return NewValidationErrf("Invalid batch %q is not a valid include expression: %v", b.IncludeExpression, err)
 	}
@@ -181,9 +184,9 @@ func (b Batch) Validate() error {
 
 	exprs := map[string]bool{}
 	for _, c := range b.Constraints {
-		err := validate.IsAPIName(b.Name, false)
+		err := validate.IsAPIName(c.Name, false)
 		if err != nil {
-			return NewValidationErrf("Invalid constraint, %q is not a valid name: %v", b.Name, err)
+			return NewValidationErrf("Invalid constraint, %q is not a valid name: %v", c.Name, err)
 		}
 
 		if exprs[c.IncludeExpression] {
@@ -191,9 +194,9 @@ func (b Batch) Validate() error {
 		}
 
 		exprs[c.IncludeExpression] = true
-		_, _, err = Instance{}.CompileIncludeExpression(b.IncludeExpression, false)
+		_, _, err = Instance{}.compileIncludeExpression(c.IncludeExpression, false, includeValidationOptions...)
 		if err != nil {
-			return NewValidationErrf("Invalid constraint %q is not a valid include expression: %v", b.IncludeExpression, err)
+			return NewValidationErrf("Invalid constraint %q is not a valid include expression: %v", c.IncludeExpression, err)
 		}
 
 		if c.MaxConcurrentInstances < 0 {
@@ -216,6 +219,20 @@ func (b Batch) Validate() error {
 		if err != nil {
 			return NewValidationErrf("Invalid placement scriptlet: %v", err)
 		}
+	}
+
+	switch b.Config.PrecutoverTopup {
+	case "", api.PRECUTOVERTOPUP_OFF, api.PRECUTOVERTOPUP_BOUNDED:
+	default:
+		return NewValidationErrf("Invalid precutover_topup %q", b.Config.PrecutoverTopup)
+	}
+
+	if b.Config.PrecutoverTopupMaxPasses < 0 {
+		return NewValidationErrf("precutover_topup_max_passes must not be negative")
+	}
+
+	if b.Config.PrecutoverTopupConvergedBytes < 0 {
+		return NewValidationErrf("precutover_topup_converged_bytes must not be negative")
 	}
 
 	if b.Config.BackgroundSyncInterval.Duration <= 0 {

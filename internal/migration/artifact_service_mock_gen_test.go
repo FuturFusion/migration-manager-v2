@@ -47,7 +47,7 @@ var _ migration.ArtifactService = &ArtifactServiceMock{}
 //			GetFilesFunc: func(id uuid.UUID) ([]string, error) {
 //				panic("mock out the GetFiles method")
 //			},
-//			HasRequiredArtifactsForInstanceFunc: func(artifacts migration.Artifacts, inst migration.Instance) error {
+//			HasRequiredArtifactsForInstanceFunc: func(artifacts migration.Artifacts, inst migration.Instance, diskLibrary api.DiskLibrary) error {
 //				panic("mock out the HasRequiredArtifactsForInstance method")
 //			},
 //			UpdateFunc: func(ctx context.Context, id uuid.UUID, artifact *migration.Artifact) error {
@@ -88,7 +88,7 @@ type ArtifactServiceMock struct {
 	GetFilesFunc func(id uuid.UUID) ([]string, error)
 
 	// HasRequiredArtifactsForInstanceFunc mocks the HasRequiredArtifactsForInstance method.
-	HasRequiredArtifactsForInstanceFunc func(artifacts migration.Artifacts, inst migration.Instance) error
+	HasRequiredArtifactsForInstanceFunc func(artifacts migration.Artifacts, inst migration.Instance, diskLibrary api.DiskLibrary) error
 
 	// UpdateFunc mocks the Update method.
 	UpdateFunc func(ctx context.Context, id uuid.UUID, artifact *migration.Artifact) error
@@ -154,6 +154,8 @@ type ArtifactServiceMock struct {
 			Artifacts migration.Artifacts
 			// Inst is the inst argument value.
 			Inst migration.Instance
+			// DiskLibrary is the diskLibrary argument value.
+			DiskLibrary api.DiskLibrary
 		}
 		// Update holds details about calls to the Update method.
 		Update []struct {
@@ -464,21 +466,23 @@ func (mock *ArtifactServiceMock) GetFilesCalls() []struct {
 }
 
 // HasRequiredArtifactsForInstance calls HasRequiredArtifactsForInstanceFunc.
-func (mock *ArtifactServiceMock) HasRequiredArtifactsForInstance(artifacts migration.Artifacts, inst migration.Instance) error {
+func (mock *ArtifactServiceMock) HasRequiredArtifactsForInstance(artifacts migration.Artifacts, inst migration.Instance, diskLibrary api.DiskLibrary) error {
 	if mock.HasRequiredArtifactsForInstanceFunc == nil {
 		panic("ArtifactServiceMock.HasRequiredArtifactsForInstanceFunc: method is nil but ArtifactService.HasRequiredArtifactsForInstance was just called")
 	}
 	callInfo := struct {
-		Artifacts migration.Artifacts
-		Inst      migration.Instance
+		Artifacts   migration.Artifacts
+		Inst        migration.Instance
+		DiskLibrary api.DiskLibrary
 	}{
-		Artifacts: artifacts,
-		Inst:      inst,
+		Artifacts:   artifacts,
+		Inst:        inst,
+		DiskLibrary: diskLibrary,
 	}
 	mock.lockHasRequiredArtifactsForInstance.Lock()
 	mock.calls.HasRequiredArtifactsForInstance = append(mock.calls.HasRequiredArtifactsForInstance, callInfo)
 	mock.lockHasRequiredArtifactsForInstance.Unlock()
-	return mock.HasRequiredArtifactsForInstanceFunc(artifacts, inst)
+	return mock.HasRequiredArtifactsForInstanceFunc(artifacts, inst, diskLibrary)
 }
 
 // HasRequiredArtifactsForInstanceCalls gets all the calls that were made to HasRequiredArtifactsForInstance.
@@ -486,12 +490,14 @@ func (mock *ArtifactServiceMock) HasRequiredArtifactsForInstance(artifacts migra
 //
 //	len(mockedArtifactService.HasRequiredArtifactsForInstanceCalls())
 func (mock *ArtifactServiceMock) HasRequiredArtifactsForInstanceCalls() []struct {
-	Artifacts migration.Artifacts
-	Inst      migration.Instance
+	Artifacts   migration.Artifacts
+	Inst        migration.Instance
+	DiskLibrary api.DiskLibrary
 } {
 	var calls []struct {
-		Artifacts migration.Artifacts
-		Inst      migration.Instance
+		Artifacts   migration.Artifacts
+		Inst        migration.Instance
+		DiskLibrary api.DiskLibrary
 	}
 	mock.lockHasRequiredArtifactsForInstance.RLock()
 	calls = mock.calls.HasRequiredArtifactsForInstance

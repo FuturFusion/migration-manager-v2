@@ -59,9 +59,9 @@ func TestLogsFlushedBeforeTerminalStatus(t *testing.T) {
 			worker := &Worker{endpoint: endpoint, uuid: "vm", logFile: path}
 			worker.logForwarder = workerlog.NewForwarder(path, uuid.NewString(), worker.sendLogs)
 			if tc.failed {
-				worker.sendErrorResponse(context.Canceled)
+				_ = worker.sendErrorResponse(context.Background(), context.Canceled)
 			} else {
-				worker.sendStatusResponse(api.WORKERRESPONSE_SUCCESS, "done")
+				_ = worker.sendStatusResponse(context.Background(), api.WORKERRESPONSE_SUCCESS, "done")
 			}
 
 			mu.Lock()

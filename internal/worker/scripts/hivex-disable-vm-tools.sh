@@ -47,65 +47,11 @@ cat << EOF >> "${software_changes}"
 
 EOF
 
-# If there's no other keys under [VMware, Inc.] then delete the whole entry.
-top_level_values="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "VMware, Inc." --max-depth 1 2>/dev/null | grep "=" || true)"
-unknown_keys="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "VMware, Inc." --max-depth 2 2>/dev/null \
-  | grep '^\[' | grep -v '^\[HKLM\\SOFTWARE\\VMware, Inc\.\]$' \
-  | grep -v -i -e '\\VMware Tools\]$' -e '\\CbLauncher\]$' -e '\\VMware VGAuth\]$' -e '\\VMware Drivers\]$' || true)"
-
-if [ -z "${top_level_values}" ] && [ -z "${unknown_keys}" ]; then
-  cat << EOF >> "${software_changes}"
-[-VMware, Inc.]
-
-EOF
-else
-  echo "SKIP - Top-level VMware entry has unknown data"
+# Append the verified SOFTWARE changes before the bulk merge.
+if [ ! -f "${1:-}" ] || ! cat "$1" >> "${software_changes}" ; then
+  echo "Failed to append VMware Tools merge fragment" >&2
+  exit 1
 fi
-
-echo "Removing components"
-# Remove all registry records for VMware Tools drivers.
-cat << EOF >> "${software_changes}"
-$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components' --unsafe-printable-strings  | awk '/^\[/ {s=$0} /=.*VMware Tools/ { print s}' | sed -e 's/^\[/[-/')
-$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components' --unsafe-printable-strings  | awk '/^\[/ {s=$0} /=.*Program Files\\Common Files\\VMware\\Drivers/ { print s}' | sed -e 's/^\[/[-/')
-$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components' --unsafe-printable-strings  | awk '/^\[/ {s=$0} /=.*ProgramData\\VMware\\VMware VGAuth/ { print s}' | sed -e 's/^\[/[-/')
-
-EOF
-
-installer_id=""
-
-# Remove the installer record.
-installers="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products' --unsafe-printable-strings  \
-  | awk '/^\[/ {s=$0} /"InstallLocation"=.*VMware Tools.*/ { print s }' \
-  | sed -e 's/^\[/[-/' -e 's|\\InstallProperties\]$|]|' | sort | uniq)"
-
-if [ -n "${installers}" ]; then
-  for installer in ${installers} ; do
-    installer_path="$(printf "%s" "${installer}" | sed -e 's/^\[-HKLM\\SOFTWARE\\//' -e 's/\]$//')"
-    installer_props="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "${installer_path}\InstallProperties" --unsafe-printable-strings)"
-
-    if printf "%s" "${installer_props}" | grep -q '^"DisplayName"=str(1):"VMware Tools"$' ; then
-      installer_id="$(printf "%s" "${installer_props}" | grep '^"ModifyPath"=str(2):"MsiExec.exe /I{.*}"$' | grep -o "{.*}")"
-      break
-    fi
-  done
-
-echo "Removing installers"
-  cat << EOF >> "${software_changes}"
-${installers}
-$(printf "%s" "${installers}" | sed -e 's/\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18/\\Classes\\Installer/')
-
-EOF
-else
-  echo "SKIP - No installers found"
-fi
-
-echo "Removing uninstallers"
-cat << EOF >> "${software_changes}"
-$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Uninstall' --unsafe-printable-strings  \
-  | awk '/^\[/ {s=$0} /"InstallLocation"=.*VMware Tools.*/ { print s }' \
-  | sed -e 's/^\[/[-/' -e 's|\\InstallProperties\]$|]|' | sort | uniq)
-
-EOF
 
 # Remove the stats provider service entries.
 stats_provider_clsid="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "Classes\CLSID" --unsafe-printable-strings 2>/dev/null | awk '/^\[/ {s=$0} /=.*VMStatsProvider Class/ {print s}' | sed -e 's/^\[/[-/')"
@@ -157,39 +103,7 @@ else
   echo "SKIP - No AppID snapshot records found"
 fi
 
-pnp_drivers="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Microsoft\Windows\CurrentVersion\Setup\PnpLockdownFiles'  | grep '^\[')"
-find "${mount_dir}/Program Files/Common Files/VMware/Drivers" -type f \( -iname \*\.dll -o -iname \*\.sys -o -iname \*\.exe \) 2>/dev/null \
-  | while IFS= read -r  file ; do
-echo "Removing PnpLockdownFiles $(basename "${file}")"
-printf "%s\n" "${pnp_drivers}" | grep "/$(basename "${file}")\]$" | sed -e 's/^\[/[-/' >> "${software_changes}"
-done
 echo >> "${software_changes}"
-
-folders="$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "Microsoft\Windows\CurrentVersion\Installer\Folders" --unsafe-printable-strings 2>/dev/null \
-  | grep -i -e 'vmware\ tools' -e 'common files\\\\vmware\\\\drivers' -e 'vmware vgauth' | sed -E 's/^("[^"]*")=(hex|str).*$/\1=-/')"
-
-if [ -n "${folders}" ]; then
-echo "Removing installer folders"
-  cat << EOF >> "${software_changes}"
-[Microsoft\Windows\CurrentVersion\Installer\Folders]
-${folders}
-
-EOF
-else
-  echo "SKIP - No installer folders found"
-fi
-
-if [ -n "${installer_id}" ]; then
-  echo "Removing uninstaller folder ${installer_id}"
-  cat << EOF >> "${software_changes}"
-[Microsoft\Windows\CurrentVersion\Installer\Folders]
-$(hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" "Microsoft\Windows\CurrentVersion\Installer\Folders" --unsafe-printable-strings 2>/dev/null \
-  | grep -i -e "installer\\\\\\\\${installer_id}" | sed -E 's/^("[^"]*")=(hex|str).*$/\1=-/')
-
-EOF
-else
-  echo "SKIP - No uninstaller ID found"
-fi
 
 echo "Applying SOFTWARE changes"
 hivexregedit --merge --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" < "${software_changes}"
@@ -200,7 +114,7 @@ if hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'Micros
   exit 1
 fi
 
-if hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'VMware, Inc\VMware Tools' --max-depth 1 > /dev/null 2>&1 ; then
+if hivexregedit --export --prefix 'HKLM\SOFTWARE' "${hive_dir}/SOFTWARE" 'VMware, Inc.\VMware Tools' --max-depth 1 > /dev/null 2>&1 ; then
   echo "VMware Tools record still exists" >&2
   exit 1
 fi
@@ -283,13 +197,12 @@ $(hivexregedit --export --prefix 'HKLM\SYSTEM' "${hive_dir}/SYSTEM" 'ControlSet0
 
 EOF
 
+# Append the verified SYSTEM driver package changes before the merge.
 echo "Removing driver packages"
-system_driver_pkgs="$(hivexregedit --export --prefix 'HKLM\SYSTEM' "${hive_dir}/SYSTEM" 'DriverDatabase\DriverPackages'  --unsafe-printable-strings 2>/dev/null | awk '/^\[/ {s=$0} ; /"OemPath"=str\(1\):".*\\Program Files\\Common Files\\VMware\\Drivers\\.*"/ { print s }')"
-system_driver_tags="$(printf "%s" "${system_driver_pkgs}" | cut -d"\\" -f5 | sed -e 's/\]$//')"
-cat << EOF >> "${system_changes}"
-$(printf "%s" "${system_driver_pkgs}" | sed -e 's/^\[/[-/')
-
-EOF
+if [ ! -f "${2:-}" ] || ! cat "$2" >> "${system_changes}" ; then
+  echo "Failed to append VMware Tools SYSTEM merge fragment" >&2
+  exit 1
+fi
 
 echo "Applying SYSTEM changes"
 hivexregedit --merge --prefix 'HKLM\SYSTEM' "${hive_dir}/SYSTEM" < "${system_changes}"
@@ -311,56 +224,15 @@ fi
 
 ## DRIVERS ##
 
-driver_tags=""
-if test -e "${hive_dir}/DRIVERS" ; then
+# The migration manager passes the verified DRIVERS changes only when that hive exists, and removes the files itself.
+if [ -n "${3:-}" ] ; then
+  if [ ! -f "$3" ] ; then
+    echo "Missing VMware Tools DRIVERS merge fragment" >&2
+    exit 1
+  fi
+
   echo "Removing driver records"
-  driver_pkgs="$(hivexregedit --export --prefix 'HKLM\DRIVERS' "${hive_dir}/DRIVERS" 'DriverDatabase\DriverPackages'  --unsafe-printable-strings \
-    | awk '/^\[/ {s=$0} ; /"OemPath"=str\(1\):".*\\Program Files\\Common Files\\VMware\\Drivers\\.*"/ { print s }')"
-
-  driver_tags="$(printf "%s" "${driver_pkgs}" | cut -d"\\" -f5 | sed -e 's/\]$//')"
-
-  echo "Removing driver inf records"
-  cat << EOF | hivexregedit --merge --prefix 'HKLM\DRIVERS' "${hive_dir}/DRIVERS"
-$(printf "%s" "${driver_pkgs}" | sed -e 's/^\[/[-/')
-$(for tag in ${driver_tags} ; do
- hivexregedit --export --prefix 'HKLM\DRIVERS' "${hive_dir}/DRIVERS" 'DriverDatabase\DriverInfFiles'  --unsafe-printable-strings \
-   | awk "/^\[/ { s=\$0 } ; /\"Active\"=str\(1\):\"${tag}\"/ { print s }" \
-   | sed -e 's/^\[/[-/'
-done)
-EOF
-
+  hivexregedit --merge --prefix 'HKLM\DRIVERS' "${hive_dir}/DRIVERS" < "$3"
 fi
 
-
-
-## FILES ##
-
-
-
-driver_files="$(find "${mount_dir}/Program Files/Common Files/VMware/Drivers" -type f -printf "%f\n" 2>/dev/null || true)"
-if [ -n "${driver_files}" ]; then
-  echo "Removing driver files"
-  find "${mount_dir}/Windows/System32/drivers" -type f | while IFS= read -r line ; do
-    if echo "${driver_files}" | grep -qixF "$(basename "${line}")" ; then
-      rm -rf "${line}"
-    fi
-  done
-else
-echo "SKIP - no driver files found"
-fi
-
-# Only remove driver store packages that the registry attributes to the VMware Tools installer.
-echo "Removing driver inf files"
-for tag in ${system_driver_tags} ${driver_tags} ; do
-  rm -rf "${mount_dir}/Windows/System32/DriverStore/FileRepository/${tag}" "${mount_dir}/Windows/System32/DriverStore/FileRepository/${tag}.ini"
-done
-
-echo "Removing remnant directories"
-rm -rf "${mount_dir}/Program Files/VMware/VMware Tools"
-rm -rf "${mount_dir}/ProgramData/Microsoft/Windows/Start Menu/Programs/Vmware/VMware Tools"
-rm -rf "${mount_dir}/ProgramData/VMware/VMware Tools"
-rm -rf "${mount_dir}/ProgramData/VMware/VMware VGAuth"
-rm -rf "${mount_dir}/Program Files/Common Files/VMware/Drivers"
-rm -rf "${mount_dir}/Program Files/Common Files/VMware/InstallerCache"
-
-echo "VMware Tools successfully cleaned up"
+echo "VMware Tools registry cleaned up"

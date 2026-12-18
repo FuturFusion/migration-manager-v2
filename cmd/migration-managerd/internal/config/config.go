@@ -117,9 +117,32 @@ func SetDefaults(s api.SystemConfig) (*api.SystemConfig, error) {
 	return &newCfg, nil
 }
 
+// OIDCEnabled returns whether the OIDC authentication is configured.
+func OIDCEnabled(cfg api.SystemSecurity) bool {
+	return cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != ""
+}
+
+// OpenFGAConfigured returns whether the OpenFGA authorization driver is configured.
+func OpenFGAConfigured(cfg api.SystemSecurity) bool {
+	return cfg.OpenFGA.APIURL != "" && cfg.OpenFGA.APIToken != "" && cfg.OpenFGA.StoreID != ""
+}
+
 func Validate(newCfg api.SystemConfig, oldCfg api.SystemConfig) error {
 	if oldCfg.Network.Address != "" && newCfg.Network.Address == "" {
 		return fmt.Errorf("Network address %q cannot be unset", oldCfg.Network.Address)
+	}
+
+	// OIDC users are authorized only by OpenFGA. Refuse a change that leaves OIDC enabled without OpenFGA. An unchanged
+	// configuration is accepted, so that an existing installation still starts; its OIDC users are refused.
+	authChanged := newCfg.Security.OIDC != oldCfg.Security.OIDC || newCfg.Security.OpenFGA != oldCfg.Security.OpenFGA
+	if authChanged && OIDCEnabled(newCfg.Security) && !OpenFGAConfigured(newCfg.Security) {
+		return fmt.Errorf("OIDC requires a fully configured OpenFGA authorization driver")
+	}
+
+	// An OIDC access token is accepted only when its audience names this server. Refuse a change that leaves OIDC enabled
+	// without an audience; as above, an unchanged configuration is accepted and its OIDC users are refused.
+	if authChanged && OIDCEnabled(newCfg.Security) && newCfg.Security.OIDC.Audience == "" {
+		return fmt.Errorf("OIDC requires a configured audience")
 	}
 
 	trustedFingerprints, err := newCfg.Security.TrustedTLSClientFingerprints()

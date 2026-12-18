@@ -21,11 +21,35 @@ fi
 
 # Install incus-agent into the target system.
 mkdir -p /mnt/config/
-mount -t 9p config /mnt/config/
-cd /mnt/config/ || exit 1
-./install.sh
+(
+  # release_config runs from the EXIT trap below, which shellcheck cannot follow.
+  # shellcheck disable=SC2317
+  release_config() {
+    rc=$?
+    trap - 0
+    trap '' HUP INT TERM
+
+    cd / || rc=1
+    if ! umount /mnt/config/; then
+      if [ "$rc" -eq 0 ]; then
+        rc=1
+      fi
+    fi
+
+    exit "$rc"
+  }
+
+  trap release_config 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  mount -t 9p config /mnt/config/
+  cd /mnt/config/ || exit 1
+  ./install.sh
+)
+
 cd /root || exit 1
-umount /mnt/config/
 
 # SELinux handling.
 if getenforce >/dev/null 2>&1 ; then

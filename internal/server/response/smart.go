@@ -23,6 +23,12 @@ func SmartError(err error) Response {
 		return EmptySyncResponse
 	}
 
+	// A busy entry is temporary: the caller can try again. This check runs before the generic 400 mappings, so an error
+	// that also wraps one of them stays retryable.
+	if errors.Is(err, migration.ErrEntryBusy) {
+		return &errorResponse{http.StatusServiceUnavailable, err.Error()}
+	}
+
 	var validationErr migration.ErrValidation
 	if errors.As(err, &validationErr) {
 		return &errorResponse{http.StatusBadRequest, err.Error()}

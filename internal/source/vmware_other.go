@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"runtime"
 
+	"github.com/google/uuid"
 	"github.com/vmware/govmomi"
 
+	"github.com/FuturFusion/migration-manager/internal/migratekit/nbdkit"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
 
@@ -19,7 +21,7 @@ type InternalVMwareSourceSpecific struct {
 	govmomiClient *govmomi.Client
 }
 
-func (s *InternalVMwareSource) ImportDisks(ctx context.Context, vmName string, statusCallback func(string, bool)) error {
+func (s *InternalVMwareSource) ImportDisks(ctx context.Context, instUUID uuid.UUID, library nbdkit.DiskLibrary, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error {
 	return fmt.Errorf("ImportDisk is not implemented on %s", runtime.GOOS)
 }
 

@@ -19,8 +19,9 @@ import (
 
 // Schema for the local database.
 func Schema() *schema.Schema {
-	dbSchema := schema.NewFromMap(updates)
-	dbSchema.Fresh(freshSchema)
+	dbSchema := schema.NewFromMap(withIdentities(updates))
+	dbSchema.Fresh(freshSchema + identityFreshSQL())
+	dbSchema.Check(checkIdentity)
 	return dbSchema
 }
 
@@ -61,6 +62,8 @@ func MaxSupportedSchema() int {
    changes to the database schema.
 
    Only append to the updates list, never remove entries and never re-order them.
+
+   Every update after the upstream base (20) needs its id in `identities` (identity.go) in the same change.
 */
 
 var updates = map[int]schema.Update{
@@ -84,6 +87,116 @@ var updates = map[int]schema.Update{
 	18: updateFromV17,
 	19: updateFromV18,
 	20: updateFromV19,
+	21: updateFromV20,
+	22: updateFromV21,
+	23: updateFromV22,
+	24: updateFromV23,
+	25: updateFromV24,
+	26: updateFromV25,
+	27: updateFromV26,
+	28: updateFromV27,
+	29: updateFromV28,
+	30: updateFromV29,
+}
+
+// updateFromV29 preserves heartbeat capability across daemon restarts (#470).
+// Workers already running at upgrade start with no recorded evidence.
+func updateFromV29(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "ALTER TABLE queue ADD COLUMN heartbeat_capable BOOLEAN NOT NULL DEFAULT 0;")
+	return err
+}
+
+func updateFromV28(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "ALTER TABLE queue ADD COLUMN cursor_park_seq INTEGER;")
+	return err
+}
+
+// updateFromV27 makes the source restore after a failed migration durable (#236): the accepted FAILED report of
+// the attempt, and the evidence of a cutover that never powered the source off.
+func updateFromV27(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN final_restore_suppressed BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN failed_execution_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE queue ADD COLUMN failed_command INTEGER NOT NULL DEFAULT 0;
+`)
+	return err
+}
+
+func updateFromV26(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN obligations INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN final_power_check_pending BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE batches ADD COLUMN reset_since DATETIME NULL;
+`)
+	return err
+}
+
+// updateFromV25 bounds the final-import guard to one corrective background pass per migration attempt.
+func updateFromV25(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN final_guard_diverted INTEGER NOT NULL DEFAULT 0;
+`)
+	return err
+}
+
+// updateFromV24 binds disk copy cursors to a target generation and a dispatch sequence.
+func updateFromV24(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN cursor_generation TEXT NOT NULL DEFAULT '';
+ALTER TABLE queue ADD COLUMN cursor_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN cursor_deliveries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN cursor_preview INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE queue_cursors (
+    queue_id    INTEGER NOT NULL REFERENCES queue(id) ON DELETE CASCADE,
+    source_disk TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    state       TEXT NOT NULL CHECK(state IN ('INVALID','COMPLETE','PARTIAL')),
+    change_id   TEXT NOT NULL DEFAULT '',
+    generation  TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    high_water  INTEGER NULL,
+    publish_seq INTEGER NOT NULL,
+    PRIMARY KEY (queue_id, source_disk),
+    CHECK(state <> 'COMPLETE' OR change_id <> '')
+);
+`)
+	return err
+}
+
+// updateFromV23 adds the recovery claim of the worker watchdog.
+func updateFromV23(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN worker_recovery_since DATETIME NULL;
+`)
+	return err
+}
+
+// updateFromV22 tracks successful background imports on the current target.
+func updateFromV22(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN background_passes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN last_pass_changed_bytes INTEGER NULL;
+`)
+	return err
+}
+
+// updateFromV21 adds the ESXi host of each queue entry and the host charge of its dispatched disk copy. Entries from
+// before this update have no host and no charge.
+func updateFromV21(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE queue ADD COLUMN source_host TEXT NOT NULL DEFAULT '';
+ALTER TABLE queue ADD COLUMN source_host_read_at DATETIME NOT NULL DEFAULT '0001-01-01 00:00:00';
+ALTER TABLE queue ADD COLUMN charged_host TEXT NOT NULL DEFAULT '';
+ALTER TABLE queue ADD COLUMN charged_sessions INTEGER NOT NULL DEFAULT 0;
+`)
+	return err
+}
+
+// updateFromV20 adds the disk library of each queue entry. Entries created before this update were copied with VMware's library.
+func updateFromV20(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `ALTER TABLE queue ADD COLUMN disk_library TEXT NOT NULL DEFAULT 'vmware';`)
+	return err
 }
 
 // updateFromV19 converts the legacy `tag.<category>` instance config keys into the `tags` property.

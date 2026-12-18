@@ -281,10 +281,16 @@ func overridingBatch(instance migration.Instance, batches []migration.Batch) str
 
 // blockedReason categorises a blocked queue entry, preferring the recorded message over the restriction check.
 func (s *statsSnapshot) blockedReason(queueEntry migration.QueueEntry) string {
-	for _, prefix := range []string{blockedReasonArtifact, blockedReasonFilesystem, blockedReasonPlacement} {
+	for _, prefix := range []string{blockedReasonArtifact, blockedReasonFilesystem, blockedReasonPlacement, blockedReasonPrivilege, blockedReasonLogin} {
 		if strings.HasPrefix(queueEntry.MigrationStatusMessage, prefix+":") {
 			return prefix
 		}
+	}
+
+	// A restriction override clears DisabledReason while the verification is still pending: the same wait
+	// as without the override (#417).
+	if queueEntry.MigrationStatusMessage == migration.VerificationWaitMessage {
+		return string(migration.DISABLEDREASON_VERIFYING_BACKGROUND_IMPORT)
 	}
 
 	instance, ok := s.instanceByUUID[queueEntry.InstanceUUID]

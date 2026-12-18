@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/FuturFusion/migration-manager/internal/migration"
+	"github.com/FuturFusion/migration-manager/internal/workertoken"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
 
@@ -52,6 +53,12 @@ func TestWorkerLogsAPI(t *testing.T) {
 
 	for _, query := range []string{"", "&instance=" + strings.ToUpper(instance.String())} {
 		status, body := probeAPI(t, workerClient, http.MethodPost, uploadURL+query, bytes.NewReader(batch), nil)
+		require.Equal(t, http.StatusOK, status, body)
+	}
+
+	for _, query := range []string{"", "?instance=" + strings.ToUpper(instance.String())} {
+		headerURL := serverURL + "/internal/worker/" + instance.String() + "/:logs" + query
+		status, body := probeAPI(t, workerClient, http.MethodPost, headerURL, bytes.NewReader(batch), map[string]string{workertoken.Header: token.String()})
 		require.Equal(t, http.StatusOK, status, body)
 	}
 

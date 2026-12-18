@@ -439,6 +439,8 @@ func TestInstanceService_Update(t *testing.T) {
 		repoGetByUUIDErr            error
 		repoUpdateErr               error
 		instanceSvcGetBatchesByUUID migration.Batches
+		repoGetQueueEntry           *migration.QueueEntry // nil: no entry
+		repoGetQueueEntryErr        error
 
 		assertErr require.ErrorAssertionFunc
 	}{
@@ -570,6 +572,73 @@ func TestInstanceService_Update(t *testing.T) {
 			assertErr: require.Error,
 		},
 		{
+			name:                        "error - an entry in flight is not opened by its snapshots",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING}},
+			repoGetQueueEntry:           &migration.QueueEntry{InstanceUUID: uuidA, MigrationStatus: api.MIGRATIONSTATUS_IDLE},
+
+			assertErr: func(tt require.TestingT, err error, a ...any) {
+				require.ErrorIs(tt, err, migration.ErrOperationNotPermitted, a...)
+			},
+		},
+		{
+			name:                        "error - an entry in flight in a failed batch is not opened by its snapshots",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_ERROR}},
+			repoGetQueueEntry:           &migration.QueueEntry{InstanceUUID: uuidA, MigrationStatus: api.MIGRATIONSTATUS_BACKGROUND_IMPORT},
+
+			assertErr: func(tt require.TestingT, err error, a ...any) {
+				require.ErrorIs(tt, err, migration.ErrOperationNotPermitted, a...)
+			},
+		},
+		{
+			name:                        "error - the batch waiver admits the snapshots",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING, Config: api.BatchConfig{RestrictionOverrides: api.InstanceRestrictionOverride{AllowExistingSnapshots: true}}}},
+
+			assertErr: func(tt require.TestingT, err error, a ...any) {
+				require.ErrorIs(tt, err, migration.ErrOperationNotPermitted, a...)
+			},
+		},
+		{
+			name:                        "success - a waiting entry is blocked by its snapshots",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING}},
+			repoGetQueueEntry:           &migration.QueueEntry{InstanceUUID: uuidA, MigrationStatus: api.MIGRATIONSTATUS_WAITING},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                        "success - an instance without an entry is blocked by its snapshots",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                        "success - an entry in flight that another reason blocks",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "bad_name", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "bad_name", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING}},
+			repoGetQueueEntry:           &migration.QueueEntry{InstanceUUID: uuidA, MigrationStatus: api.MIGRATIONSTATUS_IDLE},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                        "error - the queue entry cannot be read",
+			instance:                    migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			repoGetByUUIDInstance:       migration.Instance{UUID: uuidA, Properties: api.InstanceProperties{Location: "/inventory/path", InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "path", Architecture: "x86_64"}, OS: "os", OSDescription: "Debian", BackgroundImport: true, Snapshots: []api.InstancePropertiesSnapshot{{Name: "nightly"}}}, Source: "one", SourceType: api.SOURCETYPE_VMWARE},
+			instanceSvcGetBatchesByUUID: migration.Batches{{Status: api.BATCHSTATUS_RUNNING}},
+			repoGetQueueEntryErr:        boom.Error,
+
+			assertErr: boom.ErrorIs,
+		},
+		{
 			name: "error - invalid UUID",
 			instance: migration.Instance{
 				UUID:       uuid.Nil, // invalid
@@ -690,6 +759,18 @@ func TestInstanceService_Update(t *testing.T) {
 				GetBatchesByUUIDFunc: func(ctx context.Context, instanceUUID uuid.UUID) (migration.Batches, error) {
 					return tc.instanceSvcGetBatchesByUUID, nil
 				},
+
+				GetQueueEntryByUUIDFunc: func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, error) {
+					if tc.repoGetQueueEntryErr != nil {
+						return nil, tc.repoGetQueueEntryErr
+					}
+
+					if tc.repoGetQueueEntry == nil {
+						return nil, migration.ErrNotFound
+					}
+
+					return tc.repoGetQueueEntry, nil
+				},
 			}
 
 			instanceSvc := migration.NewInstanceService(repo)
@@ -774,6 +855,9 @@ func TestInstanceService_DeleteByUUID(t *testing.T) {
 			repo := &mock.InstanceRepoMock{
 				GetByUUIDFunc: func(ctx context.Context, id uuid.UUID) (*migration.Instance, error) {
 					return &tc.repoGetByUUIDInstance, tc.repoGetByUUIDErr
+				},
+				GetQueueEntryByUUIDFunc: func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, error) {
+					return nil, migration.ErrNotFound
 				},
 				DeleteByUUIDFunc: func(ctx context.Context, id uuid.UUID) error {
 					return tc.repoDeleteByUUIDErr

@@ -77,3 +77,23 @@ export interface SystemCertificate {
   certificate: string;
   key: string;
 }
+
+export type SystemCertificateRenewalResult =
+  | "not_configured"
+  | "not_due"
+  | "blocked_active_migrations"
+  | "queue_check_failed"
+  | "certificate_update_failed"
+  | "install_failed"
+  | "renewed";
+
+export interface SystemCertificateRenewalCheck {
+  completed_at: string;
+  result: SystemCertificateRenewalResult;
+}
+
+export interface SystemCertificateStatus {
+  expires_at: string | null;
+  acme_configured: boolean;
+  last_check: SystemCertificateRenewalCheck | null;
+}

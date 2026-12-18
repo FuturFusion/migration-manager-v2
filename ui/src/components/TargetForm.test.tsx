@@ -40,6 +40,7 @@ test("renders and submit TargetForm with OIDC auth", async () => {
       trusted_server_certificate_fingerprint: "",
       create_limit: 10,
       import_limit: 50,
+      worker_lookahead: 0,
     },
   });
 });
@@ -88,6 +89,69 @@ test("renders and submit TargetForm with TLS auth", async () => {
       trusted_server_certificate_fingerprint: "abc",
       create_limit: 10,
       import_limit: 50,
+      worker_lookahead: 0,
     },
   });
+});
+
+test("round-trips all writable fields", async () => {
+  const target = {
+    name: "Target4",
+    target_type: TargetType.Incus,
+    properties: {
+      endpoint: "192.168.1.13",
+      tls_client_cert: "test cert",
+      tls_client_key: "test key",
+      trusted_server_certificate_fingerprint: "abc",
+      import_limit: 7,
+      create_limit: 3,
+      worker_lookahead: 2,
+      connection_timeout: "2m",
+    },
+  } as const;
+  const onSubmit = vi.fn();
+  render(
+    <MemoryRouter>
+      <TargetForm target={target} onSubmit={onSubmit} />
+    </MemoryRouter>,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  expect(onSubmit).toHaveBeenCalledWith(target);
+});
+
+test("keeps worker_lookahead when a target is edited", async () => {
+  const handleSubmit = vi.fn();
+
+  render(
+    <MemoryRouter>
+      <TargetForm
+        target={{
+          name: "Target3",
+          target_type: TargetType.Incus,
+          properties: {
+            endpoint: "192.168.1.12",
+            tls_client_cert: "",
+            tls_client_key: "",
+            trusted_server_certificate_fingerprint: "",
+            import_limit: 4,
+            create_limit: 2,
+            worker_lookahead: 3,
+            connection_timeout: "1m",
+          },
+        }}
+        onSubmit={handleSubmit}
+      />
+    </MemoryRouter>,
+  );
+
+  expect(screen.getByLabelText("Worker lookahead")).toHaveValue(3);
+
+  await act(async () => {
+    await fireEvent.click(screen.getByText("Submit"));
+  });
+
+  expect(handleSubmit).toHaveBeenCalledTimes(1);
+  expect(handleSubmit.mock.calls[0][0].properties.worker_lookahead).toBe(3);
 });

@@ -2,7 +2,9 @@ package oidc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,6 +20,10 @@ import (
 )
 
 var defaultOidcScopes = []string{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}
+
+// errNoAudience refuses every OIDC token while no audience is configured: only the audience tells a token that is
+// meant for this server from a token that the same issuer gave to another application.
+var errNoAudience = errors.New("OIDC requires a configured audience")
 
 // Verifier holds all information needed to verify an access token offline.
 type Verifier struct {
@@ -46,6 +52,11 @@ func (e AuthError) Unwrap() error {
 
 // Auth extracts the token, validates it and returns the user information.
 func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, error) {
+	// Refuse before any token is read, so that no discovery or refresh request goes to the issuer.
+	if o.audience == "" {
+		return "", &AuthError{errNoAudience}
+	}
+
 	var token string
 
 	auth := r.Header.Get("Authorization")
@@ -109,53 +120,31 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 
 		// If we have a ResponseWriter, refresh the cookies.
 		if w != nil {
-			// Update the access token cookie.
-			accessCookie := http.Cookie{
-				Name:     "oidc_access",
-				Value:    tokens.AccessToken,
-				Path:     "/",
-				Secure:   true,
-				HttpOnly: false,
-				SameSite: http.SameSiteStrictMode,
-			}
-
-			http.SetCookie(w, &accessCookie)
-
-			// Update the refresh token cookie.
-			if tokens.RefreshToken != "" {
-				refreshCookie := http.Cookie{
-					Name:     "oidc_refresh",
-					Value:    tokens.RefreshToken,
-					Path:     "/",
-					Secure:   true,
-					HttpOnly: false,
-					SameSite: http.SameSiteStrictMode,
-				}
-
-				http.SetCookie(w, &refreshCookie)
-			}
+			setTokenCookies(w, tokens.AccessToken, tokens.RefreshToken, "")
 		}
 	}
 
-	if o.claim != "" {
-		claim := claims.Claims[o.claim]
-		username, ok := claim.(string)
-		if claim == nil || !ok || username == "" {
-			return "", fmt.Errorf("OIDC user is missing required claim %q", o.claim)
+	return usernameFromClaims(claims.Subject, claims.Claims, o.claim)
+}
+
+// usernameFromClaims returns the username of a verified access token: the configured claim, or the token subject when
+// no claim is configured. The subject is the identifier that the issuer assigns and never reassigns; the e-mail claim
+// is not used by default, because at some issuers a user can set it to the address of another user.
+func usernameFromClaims(subject string, claims map[string]any, claimName string) (string, error) {
+	if claimName != "" {
+		username, ok := claims[claimName].(string)
+		if !ok || username == "" {
+			return "", fmt.Errorf("OIDC user is missing required claim %q", claimName)
 		}
 
 		return username, nil
 	}
 
-	user, ok := claims.Claims["email"]
-	if ok && user != nil {
-		v, ok := user.(string)
-		if ok && v != "" {
-			return v, nil
-		}
+	if subject == "" {
+		return "", fmt.Errorf("OIDC token has no subject")
 	}
 
-	return claims.Subject, nil
+	return subject, nil
 }
 
 func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
@@ -185,41 +174,7 @@ func (o *Verifier) Logout(w http.ResponseWriter, r *http.Request) {
 		_, _ = rp.EndSession(r.Context(), provider, token, fmt.Sprintf("https://%s", r.Host), "", "", nil)
 	}
 
-	// Access token.
-	accessCookie := http.Cookie{
-		Name:     "oidc_access",
-		Path:     "/",
-		Secure:   true,
-		HttpOnly: false,
-		SameSite: http.SameSiteStrictMode,
-		Expires:  time.Unix(0, 0),
-	}
-
-	http.SetCookie(w, &accessCookie)
-
-	// ID token.
-	idCookie := http.Cookie{
-		Name:     "oidc_id",
-		Path:     "/",
-		Secure:   true,
-		HttpOnly: false,
-		SameSite: http.SameSiteStrictMode,
-		Expires:  time.Unix(0, 0),
-	}
-
-	http.SetCookie(w, &idCookie)
-
-	// Refresh token.
-	refreshCookie := http.Cookie{
-		Name:     "oidc_refresh",
-		Path:     "/",
-		Secure:   true,
-		HttpOnly: false,
-		SameSite: http.SameSiteStrictMode,
-		Expires:  time.Unix(0, 0),
-	}
-
-	http.SetCookie(w, &refreshCookie)
+	clearTokenCookies(w)
 }
 
 func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
@@ -230,45 +185,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	handler := rp.CodeExchangeHandler(func(w http.ResponseWriter, r *http.Request, tokens *oidc.Tokens[*oidc.IDTokenClaims], state string, rp rp.RelyingParty) {
-		// Access token.
-		accessCookie := http.Cookie{
-			Name:     "oidc_access",
-			Value:    tokens.AccessToken,
-			Path:     "/",
-			Secure:   true,
-			HttpOnly: false,
-			SameSite: http.SameSiteStrictMode,
-		}
-
-		http.SetCookie(w, &accessCookie)
-
-		// Refresh token.
-		if tokens.RefreshToken != "" {
-			refreshCookie := http.Cookie{
-				Name:     "oidc_refresh",
-				Value:    tokens.RefreshToken,
-				Path:     "/",
-				Secure:   true,
-				HttpOnly: false,
-				SameSite: http.SameSiteStrictMode,
-			}
-
-			http.SetCookie(w, &refreshCookie)
-		}
-
-		// ID token.
-		if tokens.IDToken != "" {
-			idCookie := http.Cookie{
-				Name:     "oidc_id",
-				Value:    tokens.IDToken,
-				Path:     "/",
-				Secure:   true,
-				HttpOnly: false,
-				SameSite: http.SameSiteStrictMode,
-			}
-
-			http.SetCookie(w, &idCookie)
-		}
+		setTokenCookies(w, tokens.AccessToken, tokens.RefreshToken, tokens.IDToken)
 
 		// Send to the UI.
 		// NOTE: Once the UI does the redirection on its own, we may be able to use the referer here instead.
@@ -278,8 +195,13 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 	handler(w, r)
 }
 
-// VerifyAccessToken is a wrapper around op.VerifyAccessToken which avoids having to deal with Go generics elsewhere. It validates the access token (issuer, signature and expiration).
+// VerifyAccessToken wraps op.VerifyAccessToken and validates the issuer, signature, expiration and configured
+// audience. It refuses every token when no audience is configured.
 func (o *Verifier) VerifyAccessToken(ctx context.Context, token string) (*oidc.AccessTokenClaims, error) {
+	if o.audience == "" {
+		return nil, errNoAudience
+	}
+
 	var err error
 
 	if o.accessTokenVerifier == nil {
@@ -296,7 +218,7 @@ func (o *Verifier) VerifyAccessToken(ctx context.Context, token string) (*oidc.A
 
 	// Check that the token includes the configured audience.
 	audience := claims.GetAudience()
-	if o.audience != "" && !slices.Contains(audience, o.audience) {
+	if !slices.Contains(audience, o.audience) {
 		return nil, fmt.Errorf("Provided OIDC token doesn't allow the configured audience")
 	}
 
@@ -326,8 +248,49 @@ func (o *Verifier) IsRequest(r *http.Request) bool {
 	return false
 }
 
+// newCookieHandler returns the cookie handler of the login flow (state and PKCE cookies). Its cookies are Secure:
+// the callback URL is always https.
+func newCookieHandler(key []byte) *httphelper.CookieHandler {
+	return httphelper.NewCookieHandler(key, key)
+}
+
+// tokenCookie returns a cookie that carries an OIDC token. Scripts cannot read it (HttpOnly), it is sent only over
+// TLS and only for requests from the site itself.
+func tokenCookie(name string, value string) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	}
+}
+
+// setTokenCookies sets the access token cookie, and the refresh and ID token cookies when those tokens are present.
+func setTokenCookies(w http.ResponseWriter, accessToken string, refreshToken string, idToken string) {
+	http.SetCookie(w, tokenCookie("oidc_access", accessToken))
+
+	if refreshToken != "" {
+		http.SetCookie(w, tokenCookie("oidc_refresh", refreshToken))
+	}
+
+	if idToken != "" {
+		http.SetCookie(w, tokenCookie("oidc_id", idToken))
+	}
+}
+
+// clearTokenCookies removes the OIDC token cookies.
+func clearTokenCookies(w http.ResponseWriter) {
+	for _, name := range []string{"oidc_access", "oidc_id", "oidc_refresh"} {
+		cookie := tokenCookie(name, "")
+		cookie.Expires = time.Unix(0, 0)
+		http.SetCookie(w, cookie)
+	}
+}
+
 func (o *Verifier) getProvider(r *http.Request) (rp.RelyingParty, error) {
-	cookieHandler := httphelper.NewCookieHandler(o.cookieKey, o.cookieKey, httphelper.WithUnsecure())
+	cookieHandler := newCookieHandler(o.cookieKey)
 	options := []rp.Option{
 		rp.WithCookieHandler(cookieHandler),
 		rp.WithVerifierOpts(rp.WithIssuedAtOffset(5 * time.Second)),
@@ -369,6 +332,14 @@ func NewVerifier(issuer string, clientid string, scope string, audience string, 
 	scopesLen := len(scopes)
 	if (scopesLen == 0) || (scopesLen == 1 && scopes[0] == "") {
 		scopes = defaultOidcScopes
+	}
+
+	if audience == "" {
+		slog.Warn("OIDC is configured without an audience: OIDC users are refused until an audience is configured")
+	}
+
+	if claim == "" {
+		slog.Warn("OIDC users are identified by the token subject (sub): rewrite grants that use e-mail addresses for the subject, or set the OIDC claim explicitly")
 	}
 
 	verifier := &Verifier{issuer: issuer, clientID: clientid, scopes: scopes, audience: audience, cookieKey: cookieKey, claim: claim}

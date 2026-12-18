@@ -1,54 +1,30 @@
 package migration
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/FuturFusion/migration-manager/internal/transaction"
-	"github.com/FuturFusion/migration-manager/internal/util"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
 
+var ErrSourceInActiveBatch = errors.New("cannot be modified because it is part of an active batch")
+
 type sourceService struct {
 	repo SourceRepo
-
-	importCache *util.Cache[string, int]
 }
 
 var _ SourceService = &sourceService{}
 
 func NewSourceService(repo SourceRepo) sourceService {
 	return sourceService{
-		repo:        repo,
-		importCache: util.NewCache[string, int](),
+		repo: repo,
 	}
-}
-
-func (s sourceService) InitImportCache(initial map[string]int) error {
-	return s.importCache.Replace(initial)
-}
-
-func (s sourceService) GetCachedImports(sourceName string) int {
-	val, _ := s.importCache.Read(sourceName)
-	return val
-}
-
-func (s sourceService) RecordActiveImport(sourceName string) {
-	s.importCache.Write(sourceName, 1, func(existingVal, newVal int) int {
-		return existingVal + newVal
-	})
-}
-
-func (s sourceService) RemoveActiveImport(sourceName string) {
-	s.importCache.Write(sourceName, 1, func(existingVal, newVal int) int {
-		if existingVal > 0 {
-			return existingVal - newVal
-		}
-
-		return existingVal
-	})
 }
 
 func (s sourceService) Create(ctx context.Context, newSource Source) (Source, error) {
@@ -91,7 +67,14 @@ func (s sourceService) GetByName(ctx context.Context, name string) (*Source, err
 	return s.repo.GetByName(ctx, name)
 }
 
-func (s sourceService) Update(ctx context.Context, name string, newSource *Source, instanceService InstanceService) error {
+// MarkLoginRefused records a failed automatic login without contacting the source again.
+func (s sourceService) MarkLoginRefused(ctx context.Context, name string, original []byte) (bool, error) {
+	return s.repo.MarkLoginRefused(ctx, name, original)
+}
+
+// PrepareUpdate validates a changed source and checks its connectivity. It calls the source, so it must run outside any
+// transaction; Update then stores the result.
+func (s sourceService) PrepareUpdate(ctx context.Context, newSource *Source) error {
 	err := newSource.SetDefaults()
 	if err != nil {
 		return err
@@ -105,7 +88,47 @@ func (s sourceService) Update(ctx context.Context, name string, newSource *Sourc
 	// Reset connectivity status to trigger a scan on update.
 	newSource.SetExternalConnectivityStatus(api.EXTERNALCONNECTIVITYSTATUS_UNKNOWN)
 
-	err = s.updateSourceConnectivity(ctx, newSource)
+	// The check of an update has the same limit as the target check.
+	ctx, cancel := context.WithTimeout(ctx, time.Second*30)
+	defer cancel()
+
+	return s.updateSourceConnectivity(ctx, newSource)
+}
+
+// CheckModifiable finishes its transaction before the caller tests connectivity.
+func (s sourceService) CheckModifiable(ctx context.Context, name string, instanceService InstanceService) error {
+	if instanceService == nil {
+		return ErrOperationNotPermitted
+	}
+
+	return transaction.Do(ctx, func(ctx context.Context) error {
+		_, err := s.canBeModified(ctx, name, instanceService)
+		return err
+	})
+}
+
+// Update stores a source that PrepareUpdate prepared. It makes no call to the source.
+func (s sourceService) Update(ctx context.Context, name string, newSource *Source, instanceService InstanceService) error {
+	return s.update(ctx, name, newSource, instanceService, false)
+}
+
+// UpdateCredentials stores a credential candidate that passed PrepareUpdate.
+func (s sourceService) UpdateCredentials(ctx context.Context, name string, candidate *Source, instanceService InstanceService) error {
+	if instanceService == nil || candidate == nil || candidate.SourceType != api.SOURCETYPE_VMWARE ||
+		candidate.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK {
+		return ErrOperationNotPermitted
+	}
+
+	return s.update(ctx, name, candidate, instanceService, true)
+}
+
+func (s sourceService) update(ctx context.Context, name string, newSource *Source, instanceService InstanceService, credentials bool) error {
+	err := newSource.SetDefaults()
+	if err != nil {
+		return err
+	}
+
+	err = newSource.Validate()
 	if err != nil {
 		return err
 	}
@@ -114,8 +137,29 @@ func (s sourceService) Update(ctx context.Context, name string, newSource *Sourc
 		monitoringName := newSource.Name
 		if instanceService != nil {
 			_, err := s.canBeModified(ctx, name, instanceService)
-			if err != nil {
+			if err != nil && (!credentials || !errors.Is(err, ErrSourceInActiveBatch)) {
 				return fmt.Errorf("Unable to update source %q: %w", newSource.Name, err)
+			}
+
+			if credentials {
+				stored, err := s.repo.GetByName(ctx, name)
+				if err != nil {
+					return err
+				}
+
+				expected, ok, err := CredentialCandidate(*stored, *newSource)
+				if err != nil {
+					return err
+				}
+
+				if !ok {
+					return ErrOperationNotPermitted
+				}
+
+				expected.SetExternalConnectivityStatus(api.EXTERNALCONNECTIVITYSTATUS_OK)
+				if !bytes.Equal(expected.Properties, newSource.Properties) {
+					return ErrOperationNotPermitted
+				}
 			}
 
 			if newSource.SourceType == api.SOURCETYPE_VROPS {
@@ -182,6 +226,7 @@ func (s sourceService) canBeModified(ctx context.Context, sourceName string, ins
 		return nil, fmt.Errorf("Failed to get instances for source %q: %w", sourceName, err)
 	}
 
+	var activeErr error
 	for _, instanceUUID := range instances {
 		batches, err := instanceService.GetBatchesByUUID(ctx, instanceUUID)
 		if err != nil {
@@ -190,11 +235,15 @@ func (s sourceService) canBeModified(ctx context.Context, sourceName string, ins
 
 		if len(batches) > 0 {
 			for _, b := range batches {
-				if b.Status != api.BATCHSTATUS_DEFINED && b.Status != api.BATCHSTATUS_FINISHED {
-					return nil, fmt.Errorf("Instance %q cannot be modified because it is part of an active batch", instanceUUID)
+				if activeErr == nil && b.Status != api.BATCHSTATUS_DEFINED && b.Status != api.BATCHSTATUS_FINISHED {
+					activeErr = fmt.Errorf("Instance %q %w", instanceUUID, ErrSourceInActiveBatch)
 				}
 			}
 		}
+	}
+
+	if activeErr != nil {
+		return nil, activeErr
 	}
 
 	return instances, nil

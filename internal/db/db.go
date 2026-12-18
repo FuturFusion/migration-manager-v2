@@ -5,7 +5,10 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 
 	"github.com/FuturFusion/migration-manager/internal/db/query"
@@ -79,6 +82,7 @@ func (n *Node) SchemaVersion(ctx context.Context) (int64, error) {
 // with any error occurred.
 func EnsureSchema(db *sql.DB, dir string) (int, bool, error) {
 	backupDone := false
+	stockBackupDone := false
 
 	schema := Schema()
 	schema.File(filepath.Join(dir, "patch.local.sql")) // Optional custom queries
@@ -92,6 +96,29 @@ func EnsureSchema(db *sql.DB, dir string) (int, bool, error) {
 			}
 
 			backupDone = true
+		}
+
+		// The first update of a stock database: keep that database for good, it is the only way back to stock.
+		if !stockBackupDone && version >= 0 && version <= upstreamBase {
+			path := filepath.Join(dir, "local.db")
+			_, err := os.Stat(path + ".v0.8.4.bak")
+			if errors.Is(err, fs.ErrNotExist) {
+				slog.Info(`Updating a stock database. Backup kept as "local.db.v0.8.4.bak"`)
+				err = keepStockBackup(path)
+			} else if err == nil {
+				// A backup of an earlier start: check it, and make its name durable again (that start may have
+				// failed after the rename, before its directory sync).
+				err = checkStockBackup(path + ".v0.8.4.bak")
+				if err == nil {
+					err = syncDirectory(dir)
+				}
+			}
+
+			if err != nil {
+				return err
+			}
+
+			stockBackupDone = true
 		}
 
 		if version == -1 {

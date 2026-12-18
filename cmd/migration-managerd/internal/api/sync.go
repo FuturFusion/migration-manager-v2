@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,6 @@ import (
 	internalAPI "github.com/FuturFusion/migration-manager/internal/api"
 	"github.com/FuturFusion/migration-manager/internal/logger"
 	"github.com/FuturFusion/migration-manager/internal/migration"
-	"github.com/FuturFusion/migration-manager/internal/queue"
 	"github.com/FuturFusion/migration-manager/internal/source"
 	"github.com/FuturFusion/migration-manager/internal/transaction"
 	"github.com/FuturFusion/migration-manager/shared/api"
@@ -28,13 +28,28 @@ import (
 // syncLock ensures source syncing is sequential.
 var syncLock sync.Mutex
 
+// inventoryRead identifies the source configuration and start order of one VMware collection.
+type inventoryRead struct {
+	source   migration.Source
+	sequence uint64
+}
+
+func (d *Daemon) nextInventoryRead(src migration.Source) inventoryRead {
+	src.Properties = bytes.Clone(src.Properties)
+
+	return inventoryRead{
+		source:   src,
+		sequence: d.inventorySeq.Add(1),
+	}
+}
+
 func (d *Daemon) syncActiveBatches(ctx context.Context) error {
-	var states map[string]queue.MigrationState
+	var entries migration.QueueEntries
 	err := transaction.Do(ctx, func(ctx context.Context) error {
 		var err error
-		states, err = d.queueHandler.GetMigrationState(ctx, api.BATCHSTATUS_RUNNING, api.MIGRATIONSTATUS_BACKGROUND_IMPORT, api.MIGRATIONSTATUS_FINAL_IMPORT, api.MIGRATIONSTATUS_CREATING)
+		entries, err = d.queue.GetAllByState(ctx, api.MIGRATIONSTATUS_CREATING, api.MIGRATIONSTATUS_BACKGROUND_IMPORT, api.MIGRATIONSTATUS_FINAL_IMPORT, api.MIGRATIONSTATUS_POST_IMPORT, api.MIGRATIONSTATUS_IDLE)
 		if err != nil {
-			return fmt.Errorf("Failed to get running migration states: %w", err)
+			return fmt.Errorf("Failed to get the queue entries after a restart: %w", err)
 		}
 
 		return nil
@@ -43,67 +58,74 @@ func (d *Daemon) syncActiveBatches(ctx context.Context) error {
 		return err
 	}
 
-	importingFromSource := map[string]int{}
-	importingToTarget := map[string]int{}
-	importingByBatch := map[string]int{}
-	creatingOnTarget := map[string]int{}
+	// Every entry whose worker the watchdog watches gets a fresh silence interval, also in a stopped batch. Stopped
+	// batches can also have interrupted creations.
 	workerUpdates := map[uuid.UUID]time.Time{}
+	var creating migration.QueueEntries
 	now := time.Now().UTC()
-	for _, state := range states {
-		for instUUID, entry := range state.QueueEntries {
-			switch entry.MigrationStatus {
-			case api.MIGRATIONSTATUS_IDLE:
-				workerUpdates[instUUID] = now
+	for _, q := range entries {
+		if q.MigrationStatus == api.MIGRATIONSTATUS_CREATING {
+			creating = append(creating, q)
+		}
 
-			case api.MIGRATIONSTATUS_WORKER_DONE:
-				workerUpdates[instUUID] = now
-
-			case api.MIGRATIONSTATUS_POST_IMPORT:
-				workerUpdates[instUUID] = now
-
-			case api.MIGRATIONSTATUS_ERROR:
-				workerUpdates[instUUID] = now
-
-			case api.MIGRATIONSTATUS_BACKGROUND_IMPORT:
-				importingFromSource[state.Sources[instUUID].Name] = importingFromSource[state.Sources[instUUID].Name] + 1
-				importingToTarget[state.Targets[instUUID].Name] = importingToTarget[state.Targets[instUUID].Name] + 1
-				importingByBatch[state.Batch.Name] = importingByBatch[state.Batch.Name] + 1
-				workerUpdates[instUUID] = now
-
-			case api.MIGRATIONSTATUS_FINAL_IMPORT:
-				importingFromSource[state.Sources[instUUID].Name] = importingFromSource[state.Sources[instUUID].Name] + 1
-				importingToTarget[state.Targets[instUUID].Name] = importingToTarget[state.Targets[instUUID].Name] + 1
-				workerUpdates[instUUID] = now
-
-			case api.MIGRATIONSTATUS_CREATING:
-				creatingOnTarget[state.Targets[instUUID].Name] = creatingOnTarget[state.Targets[instUUID].Name] + 1
-			}
+		if watchedPhase(q) && !q.WorkerRecoverySince.Valid {
+			workerUpdates[q.InstanceUUID] = now
 		}
 	}
 
-	err = d.source.InitImportCache(importingFromSource)
-	if err != nil {
-		return fmt.Errorf("Failed to initialize source import cache: %w", err)
-	}
-
-	err = d.target.InitImportCache(importingToTarget)
-	if err != nil {
-		return fmt.Errorf("Failed to initialize target import cache: %w", err)
-	}
-
-	err = d.target.InitCreateCache(creatingOnTarget)
+	err = d.target.InitCreateCache(map[string]int{})
 	if err != nil {
 		return fmt.Errorf("Failed to initialize target create cache: %w", err)
-	}
-
-	err = d.batch.InitImportCache(importingByBatch)
-	if err != nil {
-		return fmt.Errorf("Failed to initialize batch import cache: %w", err)
 	}
 
 	err = d.queueHandler.InitWorkerCache(workerUpdates)
 	if err != nil {
 		return fmt.Errorf("Failed to initialize worker update cache: %w", err)
+	}
+
+	stranded := make(map[uuid.UUID]struct{}, len(creating))
+	for _, q := range creating {
+		stranded[q.InstanceUUID] = struct{}{}
+	}
+
+	d.strandedCreationsMu.Lock()
+	d.strandedCreations = stranded
+	d.strandedCreationsMu.Unlock()
+	return nil
+}
+
+// A failed inventory read is not evidence of a failed login.
+func (d *Daemon) syncLoginRefused(ctx context.Context, src migration.Source, err error) bool {
+	if !source.LoginRefused(err) {
+		return false
+	}
+
+	d.recordLoginRefusal(ctx, src, "sync")
+	return true
+}
+
+// Keep skipped sources' warnings without emitting or incrementing them again. Prune one source at a time: in the
+// whole sync scope, a message of one source keeps the same message of another source.
+func (d *Daemon) pruneSyncWarnings(ctx context.Context, warnings migration.Warnings, skipped map[string]bool) error {
+	scope := api.WarningScopeSync()
+	existing, err := d.warning.GetAll(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, w := range existing {
+		if skipped[w.Entity] || !scope.Match(w.ToAPI()) {
+			continue
+		}
+
+		entityScope := scope
+		entityScope.Entity = w.Entity
+		err = d.warning.RemoveStale(ctx, entityScope, warnings)
+		if err != nil {
+			return err
+		}
+
+		skipped[w.Entity] = true
 	}
 
 	return nil
@@ -114,6 +136,12 @@ func (d *Daemon) syncActiveBatches(ctx context.Context) error {
 func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 	log := slog.With(slog.String("method", "syncAllSources"))
 	log.Info("Syncing all sources")
+	d.retryRefusals(ctx)
+	skipped := map[string]bool{}
+	// The IDs of the sources whose collection was skipped or superseded: the warning cleanup keeps the warnings of
+	// their current names, also after a rename during the sync (#415).
+	keptSourceIDs := map[int64]bool{}
+	warnings := migration.Warnings{}
 	vmSourcesByName := map[string]migration.Source{}
 	networkSourcesByName := map[string]migration.Source{}
 	var sources migration.Sources
@@ -126,7 +154,18 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 		}
 
 		for _, src := range sources {
-			if src.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK {
+			if d.loginRefused(src) {
+				skipped[src.Name] = true
+				continue
+			}
+
+			status := src.GetExternalConnectivityStatus()
+			if status != api.EXTERNALCONNECTIVITYSTATUS_OK {
+				// A vROps source reports its own status when its monitoring is applied.
+				if src.SourceType != api.SOURCETYPE_VROPS {
+					warnings = append(warnings, migration.NewSyncWarning(api.SourceUnavailable, src.Name, fmt.Sprintf("status: %q", status)))
+				}
+
 				log.Warn("Skipping instance sync for unreachable source", slog.String("name", src.Name))
 				continue
 			}
@@ -150,13 +189,26 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 
 	defer func() { _ = d.syncCache.Replace(map[string]struct{}{}) }()
 
-	warnings := migration.Warnings{}
 	defer func() {
 		err := transaction.Do(ctx, func(ctx context.Context) error {
 			// If this sync succeeded, then prune warning messages and remove resolved ones.
 			if _err == nil {
+				// A skipped or superseded source may have been renamed since the source list was read.
+				if len(keptSourceIDs) > 0 {
+					currentSources, err := d.source.GetAll(ctx)
+					if err != nil {
+						return fmt.Errorf("Failed to get sources for warning cleanup: %w", err)
+					}
+
+					for _, src := range currentSources {
+						if keptSourceIDs[src.ID] {
+							skipped[src.Name] = true
+						}
+					}
+				}
+
 				log.Info("Cleaning up stale warnings")
-				err := d.warning.RemoveStale(ctx, api.WarningScopeSync(), warnings)
+				err := d.pruneSyncWarnings(ctx, warnings, skipped)
 				if err != nil {
 					return fmt.Errorf("Failed to clean up warnings: %w", err)
 				}
@@ -180,9 +232,12 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 		}
 	}()
 
+	reads := map[string]inventoryRead{}
 	networksBySrc := map[string]map[string]migration.Network{}
 	instancesBySrc := map[string]map[uuid.UUID]migration.Instance{}
+	failedIDsBySrc := map[string]map[string]struct{}{}
 	for _, src := range vmSourcesByName {
+		original := src
 		props, err := src.GetVMwareProperties()
 		if err != nil {
 			return err
@@ -190,42 +245,41 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 
 		log := log.With(slog.String("source", src.Name))
 
-		if src.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK {
-			warnings = append(warnings, migration.NewSyncWarning(api.SourceUnavailable, src.Name, fmt.Sprintf("status: %q", src.GetExternalConnectivityStatus())))
-			log.Warn("Skipping source that hasn't passed connectivity check")
+		if !d.allowLogin(ctx, original) {
+			skipped[src.Name] = true
+			keptSourceIDs[src.ID] = true
 			continue
 		}
 
-		ctx, cancel := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
-		srcNetworks, srcInstances, importWarnings, err := fetchVMWareSourceData(ctx, src)
-		if err != nil {
-			cancel()
-			warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, src.Name, err.Error()))
-			log.Error("Failed to fetch records from source", logger.Err(err))
-			continue
-		}
-
+		timeoutCtx, cancel := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
+		read := d.nextInventoryRead(original)
+		srcNetworks, srcInstances, failedIDs, importWarnings, err := fetchVMWareSourceData(timeoutCtx, src)
 		cancel()
+		if err != nil {
+			warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, src.Name, err.Error()))
+			if !d.syncLoginRefused(ctx, original, err) {
+				log.Error("Failed to fetch records from source", logger.Err(err))
+			}
+
+			continue
+		}
 
 		warnings = append(warnings, importWarnings...)
 
+		reads[src.Name] = read
 		networksBySrc[src.Name] = srcNetworks
 		instancesBySrc[src.Name] = srcInstances
+		failedIDsBySrc[src.Name] = failedIDs
 	}
 
 	for _, src := range networkSourcesByName {
-		props, err := src.GetVMwareProperties()
+		props, err := src.GetNSXProperties()
 		if err != nil {
 			return err
 		}
 
-		if src.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK {
-			warnings = append(warnings, migration.NewSyncWarning(api.SourceUnavailable, src.Name, fmt.Sprintf("status: %q", src.GetExternalConnectivityStatus())))
-			continue
-		}
-
 		ctx, cancel := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
-		found, err := fetchNSXSourceData(ctx, src, vmSourcesByName, networksBySrc)
+		_, err = fetchNSXSourceData(ctx, src, vmSourcesByName, networksBySrc)
 		if err != nil {
 			cancel()
 			warnings = append(warnings, migration.NewSyncWarning(api.NetworkImportFailed, src.Name, err.Error()))
@@ -234,10 +288,6 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 		}
 
 		cancel()
-
-		if found {
-			break
-		}
 	}
 
 	for srcName, networks := range networksBySrc {
@@ -256,40 +306,6 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 		}
 	}
 
-	// Filter out instances with duplicate UUIDs.
-	allInstancesByUUID := map[uuid.UUID]migration.Instance{}
-	for srcName, instancesByUUID := range instancesBySrc {
-		duplicateUUIDs := []uuid.UUID{}
-		for _, inst := range instancesByUUID {
-			existing, ok := allInstancesByUUID[inst.UUID]
-			if !ok {
-				allInstancesByUUID[inst.UUID] = inst
-				continue
-			}
-
-			msg := fmt.Sprintf("Duplicate UUIDs: %q. Skipped instance %q on source %q, keeping instance %q on source %q", inst.UUID.String(), inst.Properties.Location, srcName, existing.Properties.Location, existing.Source)
-			warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, srcName, msg))
-
-			// Record the instance to ignore.
-			duplicateUUIDs = append(duplicateUUIDs, inst.UUID)
-
-			log := log.With(
-				slog.String("source_recorded", existing.Source),
-				slog.String("location_recorded", existing.Properties.Location),
-				slog.String("source_ignored", inst.Source),
-				slog.String("location_ignored", inst.Properties.Location))
-
-			log.Warn("Detected instance with duplicate UUID on different sources. Update instance configuration on one source to register both instances")
-		}
-
-		// Remove duplicate UUID instances from consideration for this source.
-		for _, instUUID := range duplicateUUIDs {
-			delete(instancesByUUID, instUUID)
-		}
-
-		instancesBySrc[srcName] = instancesByUUID
-	}
-
 	vropsSources, err := d.source.GetAll(ctx, api.SOURCETYPE_VROPS)
 	if err != nil {
 		return err
@@ -303,16 +319,29 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 		return err
 	}
 
-	srcWarnings, err := d.syncSourceData(ctx, instancesBySrc, networksBySrc, vropsSources)
+	srcWarnings, superseded, err := d.syncSourceData(ctx, reads, instancesBySrc, networksBySrc, failedIDsBySrc, vropsSources)
+	for name := range superseded {
+		skipped[name] = true
+		keptSourceIDs[reads[name].source.ID] = true
+		log.Info("Skipping superseded VMware inventory", slog.String("source", name))
+	}
+
+	warnings = slices.DeleteFunc(warnings, func(w migration.Warning) bool {
+		return superseded[w.Entity]
+	})
+	warnings = append(warnings, srcWarnings...)
+
 	if err != nil {
-		for srcName := range instancesBySrc {
+		for srcName := range reads {
+			if superseded[srcName] {
+				continue
+			}
+
 			warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, srcName, fmt.Sprintf("Failed to update records: %v", err)))
 		}
 
 		return err
 	}
-
-	warnings = append(warnings, srcWarnings...)
 
 	return nil
 }
@@ -321,6 +350,12 @@ func (d *Daemon) trySyncAllSources(ctx context.Context) (_err error) {
 func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error {
 	if src.SourceType == api.SOURCETYPE_VROPS {
 		return d.syncVROpsSource(ctx, src)
+	}
+
+	d.retryRefusals(ctx)
+	original := src
+	if src.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK || d.loginPending(src) {
+		return fmt.Errorf("Cannot sync source %q: %w", src.Name, errLoginSkipped)
 	}
 
 	slog.Info("Syncing source", slog.String("source", src.Name))
@@ -332,8 +367,27 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 		return fmt.Errorf("Failed to retrieve %q sources: %w", api.SOURCETYPE_NSX_T, err)
 	}
 
+	props, err := src.GetVMwareProperties()
+	if err != nil {
+		return err
+	}
+
+	// The VMware inventory has its own deadline. Each NSX candidate and the NSX manager lookup get their own below.
+	vmCtx, cancelVM := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
+
+	err = d.checkLogin(vmCtx, original)
+	if err != nil {
+		cancelVM()
+		return fmt.Errorf("Cannot sync source %q: %w", src.Name, err)
+	}
+
+	skipped := false
 	warnings := migration.Warnings{}
 	defer func() {
+		if skipped {
+			return
+		}
+
 		err := transaction.Do(ctx, func(ctx context.Context) error {
 			sourceScope := api.WarningScopeSync()
 			sourceScope.Entity = src.Name
@@ -356,16 +410,11 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 		}
 	}()
 
-	props, err := src.GetVMwareProperties()
+	read := d.nextInventoryRead(original)
+	srcNetworks, srcInstances, failedIDs, importWarnings, err := fetchVMWareSourceData(vmCtx, src)
+	cancelVM()
 	if err != nil {
-		return err
-	}
-
-	timeoutCtx, cancel := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
-	defer cancel()
-
-	srcNetworks, srcInstances, importWarnings, err := fetchVMWareSourceData(timeoutCtx, src)
-	if err != nil {
+		d.syncLoginRefused(ctx, original, err)
 		warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, src.Name, err.Error()))
 		return err
 	}
@@ -375,6 +424,7 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 	sourcesByName := map[string]migration.Source{src.Name: src}
 	instancesBySrc := map[string]map[uuid.UUID]migration.Instance{src.Name: srcInstances}
 	networksBySrc := map[string]map[string]migration.Network{src.Name: srcNetworks}
+	failedIDsBySrc := map[string]map[string]struct{}{src.Name: failedIDs}
 
 	syncNSX := false
 	for _, net := range srcNetworks {
@@ -388,12 +438,19 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 	if syncNSX {
 		var matchingNSXSource bool
 		for _, nsxSource := range nsxSources {
-			if nsxSource.GetExternalConnectivityStatus() != api.EXTERNALCONNECTIVITYSTATUS_OK {
-				warnings = append(warnings, migration.NewSyncWarning(api.SourceUnavailable, src.Name, fmt.Sprintf("status: %q", src.GetExternalConnectivityStatus())))
+			nsxStatus := nsxSource.GetExternalConnectivityStatus()
+			if nsxStatus != api.EXTERNALCONNECTIVITYSTATUS_OK {
+				warnings = append(warnings, migration.NewSyncWarning(api.SourceUnavailable, nsxSource.Name, fmt.Sprintf("status: %q", nsxStatus)))
 				continue
 			}
 
-			matchingNSXSource, err = fetchNSXSourceData(timeoutCtx, nsxSource, sourcesByName, networksBySrc)
+			nsxProps, err := nsxSource.GetNSXProperties()
+			if err == nil {
+				nsxCtx, cancelNSX := context.WithTimeout(ctx, nsxProps.ConnectionTimeout.Duration)
+				matchingNSXSource, err = fetchNSXForOneSource(nsxCtx, nsxSource, sourcesByName, networksBySrc)
+				cancelNSX()
+			}
+
 			if err != nil {
 				warnings = append(warnings, migration.NewSyncWarning(api.NetworkImportFailed, src.Name, err.Error()))
 				return fmt.Errorf("Failed to fetch network properties from NSX: %w", err)
@@ -425,17 +482,33 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 				return fmt.Errorf("Failed to convert source %q to %q source: %w", src.Name, src.SourceType, err)
 			}
 
-			err = vmwareSrc.Connect(ctx)
+			err = d.checkLogin(ctx, original)
 			if err != nil {
+				skipped = true
+				return fmt.Errorf("Cannot sync source %q: %w", src.Name, err)
+			}
+
+			lookupCtx, cancelLookup := context.WithTimeout(ctx, props.ConnectionTimeout.Duration)
+			defer cancelLookup()
+
+			err = vmwareSrc.Connect(lookupCtx)
+			if err != nil {
+				if source.LoginRefused(err) {
+					d.recordLoginRefusal(ctx, original, "sync")
+					warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, src.Name, err.Error()))
+				}
+
 				return fmt.Errorf("Failed to connect to source %q: %w", src.Name, err)
 			}
 
-			internalSrc, ok := vmwareSrc.(*source.InternalVMwareSource)
+			defer disconnectSource(ctx, vmwareSrc, "the NSX manager lookup")
+
+			internalSrc, ok := asVMwareForLookup(vmwareSrc)
 			if !ok {
 				return fmt.Errorf("Invalid underlying source %q type %T", src.Name, vmwareSrc)
 			}
 
-			nsxIP, err = internalSrc.GetNSXManagerIP(timeoutCtx)
+			nsxIP, err = internalSrc.GetNSXManagerIP(lookupCtx)
 			if err != nil {
 				return fmt.Errorf("Failed to look for NSX Managers for source %q: %w", src.Name, err)
 			}
@@ -454,58 +527,168 @@ func (d *Daemon) syncOneSource(ctx context.Context, src migration.Source) error 
 		return err
 	}
 
-	return transaction.Do(ctx, func(ctx context.Context) error {
-		nsxURL, err := url.Parse(nsxIP)
-		if err == nil && nsxURL.String() != "" {
-			// If we detected an unrecorded NSX Manager, try to add a basic source entry with AUTH ERROR hinting to the user to setup authentication.
-			props := api.VMwareProperties{
-				Endpoint:           nsxIP,
-				ConnectivityStatus: api.EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR,
-			}
+	// Only record a discovered NSX manager after its VMware inventory commits.
+	srcWarnings, superseded, err := d.syncSourceData(
+		ctx,
+		map[string]inventoryRead{src.Name: read},
+		instancesBySrc,
+		networksBySrc,
+		failedIDsBySrc,
+		vropsSources,
+	)
+	if superseded[src.Name] {
+		skipped = true
+		slog.Info("Skipping superseded VMware inventory", slog.String("source", src.Name))
+	}
 
-			b, err := json.Marshal(props)
-			if err != nil {
-				return fmt.Errorf("Failed to marshal source properties: %w", err)
-			}
+	if err != nil {
+		return err
+	}
 
-			_, err = d.source.GetByName(ctx, nsxURL.Hostname())
-			if err != nil && !errors.Is(err, migration.ErrNotFound) {
-				return err
-			}
-
-			if err != nil {
-				_, err = d.source.Create(ctx, migration.Source{
-					Name:       nsxURL.Hostname(),
-					SourceType: api.SOURCETYPE_NSX_T,
-					Properties: b,
-					EndpointFunc: func(s api.Source) (migration.SourceEndpoint, error) {
-						return source.NewInternalNSXSourceFrom(s)
-					},
-				})
-				if err != nil {
-					return fmt.Errorf("Failed to record %q source for %q source %q: %w", api.SOURCETYPE_NSX_T, api.SOURCETYPE_VMWARE, src.Name, err)
-				}
-			}
-		}
-
-		srcWarnings, err := d.syncSourceData(ctx, instancesBySrc, networksBySrc, vropsSources)
-		if err != nil {
-			return err
-		}
-
-		warnings = append(warnings, srcWarnings...)
-
+	if skipped {
 		return nil
-	})
+	}
+
+	warnings = append(warnings, srcWarnings...)
+
+	return d.recordNSXManager(ctx, nsxIP, src.Name)
 }
 
-// syncSourceData is a helper that opens a transaction and updates the internal record of all sources with the supplied data.
-func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]map[uuid.UUID]migration.Instance, networksBySrc map[string]map[string]migration.Network, monitoringSources migration.Sources) (migration.Warnings, error) {
+// recordNSXManager adds a basic source entry with AUTH ERROR for an NSX Manager that a VMware source reported and that
+// no source records yet, hinting to the user to set up its authentication. The placeholder has no credentials, so its
+// creation makes no remote call. A source of that name that appears meanwhile is kept.
+func (d *Daemon) recordNSXManager(ctx context.Context, nsxIP string, vmwareSource string) error {
+	nsxURL, err := url.Parse(nsxIP)
+	if err != nil || nsxURL.String() == "" {
+		return nil
+	}
+
+	props := api.VMwareProperties{
+		Endpoint:           nsxIP,
+		ConnectivityStatus: api.EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR,
+	}
+
+	b, err := json.Marshal(props)
+	if err != nil {
+		return fmt.Errorf("Failed to marshal source properties: %w", err)
+	}
+
+	_, err = d.source.GetByName(ctx, nsxURL.Hostname())
+	if err == nil {
+		return nil
+	}
+
+	if !errors.Is(err, migration.ErrNotFound) {
+		return err
+	}
+
+	_, err = d.source.Create(ctx, migration.Source{
+		Name:       nsxURL.Hostname(),
+		SourceType: api.SOURCETYPE_NSX_T,
+		Properties: b,
+		EndpointFunc: func(s api.Source) (migration.SourceEndpoint, error) {
+			return source.NewInternalNSXSourceFrom(s)
+		},
+	})
+	if err != nil && !errors.Is(err, migration.ErrConstraintViolation) {
+		return fmt.Errorf("Failed to record %q source for %q source %q: %w", api.SOURCETYPE_NSX_T, api.SOURCETYPE_VMWARE, vmwareSource, err)
+	}
+
+	return nil
+}
+
+// inventorySourceCurrent checks the collected VMware configuration inside the apply transaction.
+func (d *Daemon) inventorySourceCurrent(ctx context.Context, collected migration.Source) (bool, error) {
+	current, err := d.source.GetByName(ctx, collected.Name)
+	if errors.Is(err, migration.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return current.ID == collected.ID &&
+		current.Name == collected.Name &&
+		current.SourceType == api.SOURCETYPE_VMWARE &&
+		current.SourceType == collected.SourceType &&
+		bytes.Equal(current.Properties, collected.Properties), nil
+}
+
+// syncSourceData applies current VMware inventories and returns the names of superseded collections.
+// failedIDsBySrc holds, per source, the VMs that the source listed but that failed to import: their records are kept unchanged.
+func (d *Daemon) syncSourceData(
+	ctx context.Context,
+	reads map[string]inventoryRead,
+	instancesBySrc map[string]map[uuid.UUID]migration.Instance,
+	networksBySrc map[string]map[string]migration.Network,
+	failedIDsBySrc map[string]map[string]struct{},
+	monitoringSources migration.Sources,
+) (migration.Warnings, map[string]bool, error) {
+	// The sync lock comes before the transaction, in every caller (#80).
+	if transaction.InTransaction(ctx) {
+		return nil, map[string]bool{}, fmt.Errorf("Source data must be synced outside a transaction")
+	}
+
 	syncLock.Lock()
 	defer syncLock.Unlock()
 
+	superseded := map[string]bool{}
+	candidates := make(map[string]inventoryRead, len(instancesBySrc))
+	for name := range instancesBySrc {
+		candidates[name] = reads[name]
+	}
+
+	for name := range networksBySrc {
+		candidates[name] = reads[name]
+	}
+
+	for name := range failedIDsBySrc {
+		candidates[name] = reads[name]
+	}
+
+	for name, read := range candidates {
+		if name == "" || read.source.Name != name || read.source.ID <= 0 || read.sequence == 0 {
+			return nil, superseded, fmt.Errorf("Missing or invalid inventory read for source %q", name)
+		}
+	}
+
+	supersede := func(name string) {
+		superseded[name] = true
+		delete(candidates, name)
+		delete(instancesBySrc, name)
+		delete(networksBySrc, name)
+		delete(failedIDsBySrc, name)
+	}
+
+	for name, read := range candidates {
+		if read.sequence <= d.inventoryApplied[read.source.ID] {
+			supersede(name)
+		}
+	}
+
+	// With no inventory at all, the transaction still validates the monitoring sources.
+	if len(superseded) > 0 && len(candidates) == 0 {
+		return nil, superseded, nil
+	}
+
 	warnings := migration.Warnings{}
 	err := transaction.Do(ctx, func(ctx context.Context) error {
+		for name, read := range candidates {
+			current, err := d.inventorySourceCurrent(ctx, read.source)
+			if err != nil {
+				return err
+			}
+
+			if !current {
+				supersede(name)
+			}
+		}
+
+		if len(superseded) > 0 && len(candidates) == 0 {
+			return nil
+		}
+
 		configuredSources := map[string]migration.Source{}
 		validMonitoringSources := map[string]bool{}
 		if len(monitoringSources) > 0 {
@@ -534,6 +717,18 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 		instanceIsMigrating := make(map[uuid.UUID]bool, len(migratingInstances))
 		for _, inst := range migratingInstances {
 			instanceIsMigrating[inst.UUID] = true
+		}
+
+		// The snapshot rule applies only before the worker exists: the record of an entry whose worker runs is not opened by
+		// it, whatever the status of its batch.
+		entries, err := d.queue.GetAll(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed to get queue entries: %w", err)
+		}
+
+		entryInFlight := map[uuid.UUID]bool{}
+		for _, q := range entries {
+			entryInFlight[q.InstanceUUID] = q.IsMigrating()
 		}
 
 		// Generate UUIDs for networks.
@@ -581,7 +776,11 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 			}
 		}
 
+		// Networks of kept instance records, per source. They must not be deleted while a kept record uses them.
+		keptNetworkIDsBySrc := map[string]map[string]bool{}
+
 		// Sync instances before networks so we can prune networks according to the most up-to-date information.
+		var pending []instanceImports
 		for srcName, srcInstances := range instancesBySrc {
 			// Ensure we only compare instances in the same source.
 			existingInstances := map[uuid.UUID]migration.Instance{}
@@ -590,9 +789,24 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 				return fmt.Errorf("Failed to get internal instance records for source %q: %w", srcName, err)
 			}
 
+			keptNetworkIDs := map[string]bool{}
+			retained := 0
 			for _, inst := range allInstances {
+				// The VM is still on the source, but it failed to import: keep its record unchanged.
+				// This check comes first, so that the networks of a kept record in a running batch are kept too.
+				_, fetched := srcInstances[inst.UUID]
+				_, failed := failedIDsBySrc[srcName][inst.Properties.SourceSpecificID]
+				if !fetched && failed {
+					retained++
+					for _, nic := range inst.Properties.NICs {
+						keptNetworkIDs[nic.SourceSpecificID] = true
+					}
+
+					continue
+				}
+
 				// If the instance is already assigned to a running batch, then omit it from consideration, unless it is disabled.
-				if instanceIsMigrating[inst.UUID] && inst.DisabledReason(api.InstanceRestrictionOverride{}) == nil {
+				if instanceIsMigrating[inst.UUID] && inst.DisabledReason(api.InstanceRestrictionOverride{AllowExistingSnapshots: entryInFlight[inst.UUID]}) == nil {
 					delete(srcInstances, inst.UUID)
 					continue
 				}
@@ -600,14 +814,39 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 				existingInstances[inst.UUID] = inst
 			}
 
+			keptNetworkIDsBySrc[srcName] = keptNetworkIDs
+			if retained > 0 {
+				warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, srcName, fmt.Sprintf("Kept %d existing instance records because their VMs failed to import", retained)))
+			}
+
 			warnings = append(warnings, filterVROpsMonitoring(srcInstances, existingInstances, validMonitoringSources, configuredSources)...)
-			srcWarnings, err := d.syncInstancesFromSource(ctx, srcName, d.instance, existingInstances, srcInstances)
+			srcWarnings, err := d.syncInstancesFromSource(ctx, srcName, d.instance, existingInstances, srcInstances, keptNetworkIDs)
 			if err != nil {
 				return fmt.Errorf("Failed to sync instances from %q: %w", srcName, err)
 			}
 
 			warnings = append(warnings, srcWarnings...)
+
+			imports := instanceImports{source: srcName}
+			for id := range srcInstances {
+				_, ok := existingInstances[id]
+				if !ok {
+					imports.ids = append(imports.ids, id)
+				}
+			}
+
+			if len(imports.ids) > 0 {
+				pending = append(pending, imports)
+			}
 		}
+
+		// A UUID can move only after every source has finished its deletes and updates.
+		duplicateWarnings, err := d.createMissingInstances(ctx, pending, instancesBySrc)
+		if err != nil {
+			return err
+		}
+
+		warnings = append(warnings, duplicateWarnings...)
 
 		for srcName, srcNetworks := range networksBySrc {
 			// Ensure we only compare networks in the same source.
@@ -642,9 +881,14 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 					continue
 				}
 
+				// If a kept instance record uses the network, but no imported VM does, then don't delete it.
+				srcNet, ok := srcNetworks[dbNetwork.SourceSpecificID]
+				if !ok && keptNetworkIDsBySrc[srcName][dbNetwork.SourceSpecificID] {
+					continue
+				}
+
 				// If the network data came from the instance, but we already have a network record from an NSX source, then don't overwrite it.
 				// We may get here if NSX somehow returns an error in this sync, but not in an earlier one.
-				srcNet, ok := srcNetworks[dbNetwork.SourceSpecificID]
 				if ok && slices.Contains([]api.NetworkType{api.NETWORKTYPE_VMWARE_NSX, api.NETWORKTYPE_VMWARE_DISTRIBUTED_NSX}, dbNetwork.Type) {
 					var existingProps internalAPI.NSXNetworkProperties
 					err := json.Unmarshal(dbNetwork.Properties, &existingProps)
@@ -682,10 +926,19 @@ func (d *Daemon) syncSourceData(ctx context.Context, instancesBySrc map[string]m
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		// A duplicate warning can name an owner whose creation just rolled back.
+		return nil, superseded, err
 	}
 
-	return warnings, nil
+	if d.inventoryApplied == nil {
+		d.inventoryApplied = make(map[int64]uint64)
+	}
+
+	for _, read := range candidates {
+		d.inventoryApplied[read.source.ID] = read.sequence
+	}
+
+	return warnings, superseded, nil
 }
 
 // syncNetworksFromSource updates migration manager's internal record of networks from the source.
@@ -770,8 +1023,9 @@ func (d *Daemon) syncNetworksFromSource(ctx context.Context, sourceName string, 
 	return nil
 }
 
-// syncInstancesFromSource updates migration manager's internal record of instances from the source.
-func (d *Daemon) syncInstancesFromSource(ctx context.Context, sourceName string, i migration.InstanceService, existingInstances map[uuid.UUID]migration.Instance, srcInstances map[uuid.UUID]migration.Instance) (migration.Warnings, error) {
+// syncInstancesFromSource updates or deletes existing instances from the source. The source network
+// IDs of a record whose delete is refused go into keptNetworkIDs, so that the network sync keeps those networks.
+func (d *Daemon) syncInstancesFromSource(ctx context.Context, sourceName string, i migration.InstanceService, existingInstances map[uuid.UUID]migration.Instance, srcInstances map[uuid.UUID]migration.Instance, keptNetworkIDs map[string]bool) (migration.Warnings, error) {
 	log := slog.With(
 		slog.String("method", "syncInstancesFromSource"),
 		slog.String("source", sourceName),
@@ -786,11 +1040,17 @@ func (d *Daemon) syncInstancesFromSource(ctx context.Context, sourceName string,
 			// Delete the instances that don't exist on the source.
 			log.Info("Deleting instance with no source record")
 			err := i.DeleteByUUID(ctx, instUUID)
-			if err != nil && !errors.Is(err, migration.ErrOperationNotPermitted) {
+			// A refused delete (the instance is in use, also only for now) keeps the record for a later sync.
+			if err != nil && !errors.Is(err, migration.ErrOperationNotPermitted) && !errors.Is(err, migration.ErrEntryBusy) {
 				return nil, fmt.Errorf("Failed to delete instance %q: %w", instUUID, err)
 			}
 
 			if err != nil {
+				// The record stays, so the networks that it uses stay too, as for a VM that failed to import.
+				for _, nic := range inst.Properties.NICs {
+					keptNetworkIDs[nic.SourceSpecificID] = true
+				}
+
 				log.Error("Failed to delete instance", slog.Any("error", err))
 			} else {
 				d.logHandler.SendLifecycle(ctx, event.NewInstanceEvent(event.InstanceRemoved, nil, inst.ToAPI(), inst.UUID))
@@ -834,10 +1094,59 @@ func (d *Daemon) syncInstancesFromSource(ctx context.Context, sourceName string,
 		}
 	}
 
-	// Create any missing instances.
-	for instUUID, inst := range srcInstances {
-		_, ok := existingInstances[instUUID]
-		if !ok {
+	return warnings, nil
+}
+
+type instanceImports struct {
+	source string
+	ids    []uuid.UUID
+}
+
+// createMissingInstances records the new instances after every source of the sync finished its deletes and updates. A
+// recorded UUID keeps its record; an unrecorded UUID goes to the first source by name (#71).
+func (d *Daemon) createMissingInstances(ctx context.Context, pending []instanceImports, instancesBySrc map[string]map[uuid.UUID]migration.Instance) (migration.Warnings, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	ids, err := d.instance.GetAllUUIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to get recorded instance UUIDs: %w", err)
+	}
+
+	recorded := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		recorded[id] = true
+	}
+
+	// Only unrecorded UUIDs are claimed in source name order.
+	slices.SortFunc(pending, func(a, b instanceImports) int {
+		return cmp.Compare(a.source, b.source)
+	})
+
+	var warnings migration.Warnings
+	for _, imports := range pending {
+		srcName := imports.source
+		log := slog.With(slog.String("method", "createMissingInstances"), slog.String("source", srcName))
+		for _, id := range imports.ids {
+			inst := instancesBySrc[srcName][id]
+			if recorded[id] {
+				existing, err := d.instance.GetByUUID(ctx, id)
+				if err != nil {
+					return nil, fmt.Errorf("Failed to get recorded instance %q: %w", id, err)
+				}
+
+				msg := fmt.Sprintf("Duplicate UUIDs: %q. Skipped instance %q on source %q, keeping instance %q on source %q", inst.UUID.String(), inst.Properties.Location, srcName, existing.Properties.Location, existing.Source)
+				warnings = append(warnings, migration.NewSyncWarning(api.InstanceImportFailed, srcName, msg))
+
+				slog.Warn("Detected instance with duplicate UUID on different sources. Update instance configuration on one source to register both instances",
+					slog.String("source_recorded", existing.Source),
+					slog.String("location_recorded", existing.Properties.Location),
+					slog.String("source_ignored", srcName),
+					slog.String("location_ignored", inst.Properties.Location))
+				continue
+			}
+
 			log := log.With(
 				slog.String("location", inst.Properties.Location),
 				slog.Any("uuid", inst.UUID),
@@ -850,11 +1159,12 @@ func (d *Daemon) syncInstancesFromSource(ctx context.Context, sourceName string,
 			}
 
 			log.Info("Recording new instance detected on source")
-			newInst, err := i.Create(ctx, inst)
+			newInst, err := d.instance.Create(ctx, inst)
 			if err != nil {
-				return nil, fmt.Errorf("Failed to create instance %q (%q): %w", inst.UUID.String(), inst.Properties.Location, err)
+				return nil, fmt.Errorf("Failed to create instance %q (%q) from source %q: %w", inst.UUID.String(), inst.Properties.Location, srcName, err)
 			}
 
+			recorded[newInst.UUID] = true
 			d.logHandler.SendLifecycle(ctx, event.NewInstanceEvent(event.InstanceImported, nil, newInst.ToAPI(), newInst.UUID))
 		}
 	}
@@ -893,6 +1203,40 @@ func applySDNTags(instancesBySrc map[string]map[uuid.UUID]migration.Instance, ne
 	return nil
 }
 
+// fetchNSXForOneSource fetches the NSX data of one candidate for the single-source sync. Tests replace it.
+var fetchNSXForOneSource = fetchNSXSourceData
+
+// nsxManagerReader reads the address of the NSX manager that a vCenter registers.
+type nsxManagerReader interface {
+	GetNSXManagerIP(ctx context.Context) (string, error)
+}
+
+// asVMwareForLookup returns the VMware source of the NSX manager lookup; only an internal VMware source qualifies.
+// Tests replace it.
+var asVMwareForLookup = func(src source.Source) (nsxManagerReader, bool) {
+	s, ok := src.(*source.InternalVMwareSource)
+	return s, ok
+}
+
+// nsxSyncClient is the part of the NSX source that the network enrichment of the sync uses.
+type nsxSyncClient interface {
+	Connect(ctx context.Context) error
+	Close()
+	GetComputeManagers(ctx context.Context) ([]internalAPI.NSXComputeManager, error)
+	GetSegments(ctx context.Context, populateData bool) ([]internalAPI.NSXSegment, error)
+	GetVMs(ctx context.Context) ([]internalAPI.NSXVirtualMachine, error)
+	AddSegmentData(ctx context.Context, segment *internalAPI.NSXSegment, vms []internalAPI.NSXVirtualMachine) (*internalAPI.NSXSegment, error)
+	GetTransportZone(ctx context.Context, zoneUUID uuid.UUID) (*internalAPI.NSXTransportZone, error)
+}
+
+// newNSXSyncClient builds the NSX source of the network enrichment. Tests replace it.
+var newNSXSyncClient = func(src api.Source) (nsxSyncClient, error) {
+	return source.NewInternalNSXSourceFrom(src)
+}
+
+// fetchNSXSourceData enriches the networks of the vCenters that the NSX manager manages with its segment and transport
+// zone data. It changes networksBySrc only when every lookup succeeded. It returns false when no vCenter that the NSX
+// manager manages has NSX networks.
 func fetchNSXSourceData(ctx context.Context, src migration.Source, vcenterSources map[string]migration.Source, networksBySrc map[string]map[string]migration.Network) (bool, error) {
 	log := slog.With(
 		slog.String("method", "fetchNSXSourceData"),
@@ -900,10 +1244,13 @@ func fetchNSXSourceData(ctx context.Context, src migration.Source, vcenterSource
 	)
 
 	log.Debug("Fetching NSX data for source")
-	s, err := source.NewInternalNSXSourceFrom(src.ToAPI())
+	apiSrc := src.ToAPI()
+	s, err := newNSXSyncClient(apiSrc)
 	if err != nil {
 		return false, fmt.Errorf("Failed to create NSX source from source %q: %w", src.Name, err)
 	}
+
+	defer s.Close()
 
 	err = s.Connect(ctx)
 	if err != nil {
@@ -918,14 +1265,24 @@ func fetchNSXSourceData(ctx context.Context, src migration.Source, vcenterSource
 	// Collect all vcenter compute managers.
 	vcentersByURL := map[string]internalAPI.NSXComputeManager{}
 	for _, vcenter := range vcenters {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
 		if vcenter.Type == "vCenter" {
 			vcentersByURL[vcenter.Server] = vcenter
 		}
 	}
 
-	// If we have fetched networks that belong to a vcenter that has an associated NSX manager, then fetch all the NSX segments.
+	// Only the networks of the vCenters that this NSX manager manages can take its segments. If one of them has NSX
+	// networks, then fetch all the NSX segments.
+	managed := map[string]bool{}
 	var fetchSegments bool
 	for _, vcenter := range vcenterSources {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
 		var props api.VMwareProperties
 		err := json.Unmarshal(vcenter.Properties, &props)
 		if err != nil {
@@ -943,18 +1300,21 @@ func fetchNSXSourceData(ctx context.Context, src migration.Source, vcenterSource
 		}
 
 		log.Info("Detected a vCenter in use by the NSX source", slog.String("vcenter", vcenter.Name))
-		if networksBySrc[vcenter.Name] != nil {
-			for _, network := range networksBySrc[vcenter.Name] {
-				if network.Type == api.NETWORKTYPE_VMWARE_NSX || network.Type == api.NETWORKTYPE_VMWARE_DISTRIBUTED_NSX {
-					fetchSegments = true
-					log.Info("Detected networks in use by the NSX source", slog.String("vcenter", vcenter.Name), slog.String("network", network.Location))
-					break
-				}
-			}
+		managed[vcenter.Name] = true
+		if fetchSegments {
+			continue
 		}
 
-		if fetchSegments {
-			break
+		for _, network := range networksBySrc[vcenter.Name] {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+
+			if network.Type == api.NETWORKTYPE_VMWARE_NSX || network.Type == api.NETWORKTYPE_VMWARE_DISTRIBUTED_NSX {
+				fetchSegments = true
+				log.Info("Detected networks in use by the NSX source", slog.String("vcenter", vcenter.Name), slog.String("network", network.Location))
+				break
+			}
 		}
 	}
 
@@ -972,80 +1332,136 @@ func fetchNSXSourceData(ctx context.Context, src migration.Source, vcenterSource
 		return false, err
 	}
 
-	segmentData := map[string]*internalAPI.NSXSegment{}
+	if len(segments) == 0 {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		return true, nil
+	}
+
+	type networkRef struct {
+		sourceName string
+		name       string
+		zoneUUID   uuid.UUID
+	}
+
+	// Decode each network of the managed vCenters once, and index it by its segment path.
+	refsByPath := map[string][]networkRef{}
+	for sourceName := range managed {
+		for name, network := range networksBySrc[sourceName] {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+
+			var vcProps internalAPI.VCenterNetworkProperties
+			err := json.Unmarshal(network.Properties, &vcProps)
+			if err != nil {
+				return false, err
+			}
+
+			if vcProps.SegmentPath == "" {
+				continue
+			}
+
+			refsByPath[vcProps.SegmentPath] = append(refsByPath[vcProps.SegmentPath], networkRef{sourceName: sourceName, name: name, zoneUUID: vcProps.TransportZoneUUID})
+		}
+	}
+
+	type networkUpdate struct {
+		ref        networkRef
+		properties []byte
+	}
+
+	// Stage the enriched properties, and publish them only when every lookup of this NSX manager succeeded.
+	pending := make([]networkUpdate, 0, len(refsByPath))
 	for _, baseSegment := range segments {
-		for src, networks := range networksBySrc {
-			for name, network := range networks {
-				var vcProps internalAPI.VCenterNetworkProperties
-				err := json.Unmarshal(network.Properties, &vcProps)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		refs := refsByPath[baseSegment.Path]
+		if len(refs) == 0 {
+			continue
+		}
+
+		// A path that the segment list holds twice is expanded once.
+		delete(refsByPath, baseSegment.Path)
+		segment, err := s.AddSegmentData(ctx, &baseSegment, vms)
+		if err != nil {
+			return false, err
+		}
+
+		for _, ref := range refs {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+
+			network := networksBySrc[ref.sourceName][ref.name]
+			log.Info("Recording NSX segment data", slog.String("segment", segment.Path), slog.String("network", network.Location))
+			nsxProps := internalAPI.NSXNetworkProperties{
+				Source:  apiSrc.Name,
+				Segment: *segment,
+			}
+
+			if ref.zoneUUID != uuid.Nil {
+				log.Info("Recording NSX transport zone data", slog.String("zone", ref.zoneUUID.String()), slog.String("network", network.Location))
+				zone, err := s.GetTransportZone(ctx, ref.zoneUUID)
 				if err != nil {
 					return false, err
 				}
 
-				if vcProps.SegmentPath == "" {
-					continue
-				}
-
-				if vcProps.SegmentPath == baseSegment.Path {
-					segment, ok := segmentData[baseSegment.Path]
-					if !ok {
-						segment, err = s.AddSegmentData(ctx, &baseSegment, vms)
-						if err != nil {
-							return false, err
-						}
-
-						segmentData[segment.Path] = segment
-					}
-
-					log.Info("Recording NSX segment data", slog.String("segment", segment.Path), slog.String("network", network.Location))
-					nsxProps := internalAPI.NSXNetworkProperties{
-						Source:  s.Name,
-						Segment: *segment,
-					}
-
-					if vcProps.TransportZoneUUID != uuid.Nil {
-						log.Info("Recording NSX transport zone data", slog.String("zone", vcProps.TransportZoneUUID.String()), slog.String("network", network.Location))
-						zone, err := s.GetTransportZone(ctx, vcProps.TransportZoneUUID)
-						if err != nil {
-							return false, err
-						}
-
-						nsxProps.TransportZone = *zone
-					}
-
-					b, err := json.Marshal(nsxProps)
-					if err != nil {
-						return false, err
-					}
-
-					network.Properties = b
-					networks[name] = network
-				}
+				nsxProps.TransportZone = *zone
 			}
 
-			networksBySrc[src] = networks
+			b, err := json.Marshal(nsxProps)
+			if err != nil {
+				return false, err
+			}
+
+			pending = append(pending, networkUpdate{ref: ref, properties: b})
 		}
+	}
+
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
+	for _, update := range pending {
+		network := networksBySrc[update.ref.sourceName][update.ref.name]
+		network.Properties = update.properties
+		networksBySrc[update.ref.sourceName][update.ref.name] = network
 	}
 
 	return true, nil
 }
 
 // fetchVMWareSourceData connects to a VMWare source and returns the resources we care about, keyed by their unique identifiers.
-func fetchVMWareSourceData(ctx context.Context, src migration.Source) (map[string]migration.Network, map[uuid.UUID]migration.Instance, migration.Warnings, error) {
+// It also returns the VMs that the source listed but that failed to import.
+func fetchVMWareSourceData(ctx context.Context, src migration.Source) (map[string]migration.Network, map[uuid.UUID]migration.Instance, map[string]struct{}, migration.Warnings, error) {
 	slog.Debug("Fetching VMware data for source", slog.String("source", src.Name))
 	s, err := source.NewVMSource(src.ToAPI())
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("Failed to create VMwareSource from source: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("Failed to create VMwareSource from source: %w", err)
 	}
 
 	err = s.Connect(ctx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("Failed to connect to source: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("Failed to connect to source: %w", err)
 	}
 
+	defer disconnectSource(ctx, s, "a source inventory")
+
+	var failedIDs map[string]struct{}
 	instances, allNetworks, warnings, err := s.GetAllVMs(ctx)
+	var incompleteErr *source.IncompleteInventoryError
+	if errors.As(err, &incompleteErr) {
+		failedIDs = incompleteErr.SourceSpecificIDs
+		err = nil
+	}
+
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("Failed to get VMs: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("Failed to get VMs: %w", err)
 	}
 
 	// Only record networks that are actually in use by detected VMs.
@@ -1075,5 +1491,5 @@ func fetchVMWareSourceData(ctx context.Context, src migration.Source) (map[strin
 		instanceMap[inst.UUID] = inst
 	}
 
-	return networkMap, instanceMap, warnings, nil
+	return networkMap, instanceMap, failedIDs, warnings, nil
 }

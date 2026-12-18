@@ -83,6 +83,12 @@ func (s *Schema) Hook(hook Hook) {
 	s.hook = hook
 }
 
+// Check instructs the schema to invoke the given function before applying any update, with the current version
+// and the running transaction. Any previously installed check will be replaced.
+func (s *Schema) Check(check Check) {
+	s.check = check
+}
+
 // Fresh sets a statement that will be used to create the schema from scratch
 // when bootstraping an empty database. It should be a "flattening" of the
 // available updates, generated using the Dump() method. If not given, all

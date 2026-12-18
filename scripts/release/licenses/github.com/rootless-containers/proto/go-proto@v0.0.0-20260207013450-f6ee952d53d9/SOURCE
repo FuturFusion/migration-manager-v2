@@ -1,0 +1,5 @@
+The Go module github.com/rootless-containers/proto/go-proto has no licence file in its module
+directory. COPYING here is a byte copy of COPYING (Apache-2.0) at the root of its repository, at the
+commit of this module version:
+https://raw.githubusercontent.com/rootless-containers/proto/f6ee952d53d958e4583633302a7b3c1ae60b1adc/COPYING
+SHA-256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30

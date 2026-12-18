@@ -42,7 +42,7 @@ func TestSourceService_Create(t *testing.T) {
 				ID:         1,
 				Name:       "one",
 				SourceType: api.SOURCETYPE_VMWARE,
-				Properties: json.RawMessage(`{"endpoint":"endpoint.url","username":"user","password":"pass","connectivity_status":"OK","connection_timeout":"10m0s","sync_timeout":"10s","sync_limit":1,"datacenters":["/..."]}`),
+				Properties: json.RawMessage(`{"endpoint":"endpoint.url","username":"user","password":"pass","connectivity_status":"OK","connection_timeout":"10m0s","sync_timeout":"10s","sync_limit":1,"datacenters":["/..."],"disk_library":"openvddk","transports":["nbdssl"]}`),
 			},
 
 			assertErr: require.NoError,
@@ -92,7 +92,7 @@ func TestSourceService_Create(t *testing.T) {
 				ID:         1,
 				Name:       "one",
 				SourceType: api.SOURCETYPE_VMWARE,
-				Properties: json.RawMessage(`{"endpoint":"endpoint.url","username":"user","password":"pass","connectivity_status":"OK","connection_timeout":"5s","sync_timeout":"4s","sync_limit":2,"datacenters":["/dc1/...","/dc2/...","/dc3/..."]}`),
+				Properties: json.RawMessage(`{"endpoint":"endpoint.url","username":"user","password":"pass","connectivity_status":"OK","connection_timeout":"5s","sync_timeout":"4s","sync_limit":2,"datacenters":["/dc1/...","/dc2/...","/dc3/..."],"disk_library":"openvddk","transports":["nbdssl"]}`),
 			},
 
 			assertErr: require.NoError,

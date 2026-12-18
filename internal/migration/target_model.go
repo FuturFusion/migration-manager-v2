@@ -68,6 +68,39 @@ func (t Target) validateTargetTypeIncus() error {
 		return NewValidationErrf("Invalid target, connection timeout %q is not a valid duration", properties.ConnectionTimeout.String())
 	}
 
+	if properties.WorkerLookahead < 0 {
+		return NewValidationErrf("Invalid target, worker_lookahead %d can not be negative", properties.WorkerLookahead)
+	}
+
+	switch properties.CapacityCheck {
+	case "", CapacityCheckEnforce, CapacityCheckOff:
+	default:
+		return NewValidationErrf("Invalid target, capacity_check %q must be %q or %q", properties.CapacityCheck, CapacityCheckEnforce, CapacityCheckOff)
+	}
+
+	if properties.HostMemoryReserve < 0 {
+		return NewValidationErrf("Invalid target, host_memory_reserve %d can not be negative", properties.HostMemoryReserve)
+	}
+
+	// A JSON null would leave either setting at its default: it is refused.
+	var fields struct {
+		CapacityCheck     json.RawMessage `json:"capacity_check"`
+		HostMemoryReserve json.RawMessage `json:"host_memory_reserve"`
+	}
+
+	err = json.Unmarshal(t.Properties, &fields)
+	if err != nil {
+		return NewValidationErrf("Invalid properties for Incus type: %v", err)
+	}
+
+	if string(fields.CapacityCheck) == "null" {
+		return NewValidationErrf("Invalid target, capacity_check must be a string")
+	}
+
+	if string(fields.HostMemoryReserve) == "null" {
+		return NewValidationErrf("Invalid target, host_memory_reserve must be an integer")
+	}
+
 	return nil
 }
 

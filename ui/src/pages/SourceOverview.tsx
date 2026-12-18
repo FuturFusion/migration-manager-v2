@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { fetchSource } from "api/sources";
+import HostSessionLimitRow from "components/HostSessionLimitRow";
 import { VMwareProperties, VROpsProperties } from "types/source";
 import { SourceType } from "util/source";
 
@@ -74,6 +75,7 @@ const SourceOverview = () => {
           </div>
         </div>
       )}
+      <HostSessionLimitRow source={source} />
       {source?.source_type == SourceType.VMware && (
         <>
           <div className="row">

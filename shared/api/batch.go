@@ -144,7 +144,33 @@ type BatchConfig struct {
 
 	// The minimum amount of time before the migration window begins that background sync can be re-attempted.
 	FinalBackgroundSyncLimit Duration `json:"final_background_sync_limit" yaml:"final_background_sync_limit"`
+
+	// Bounded extra background passes before cutover without migration windows. Empty or "off" keeps the existing
+	// behaviour: the final import starts after the first background copy, and only a cutover that a constraint holds
+	// repeats the interval resync.
+	PrecutoverTopup PrecutoverTopupType `json:"precutover_topup,omitempty" yaml:"precutover_topup,omitempty"`
+
+	// Maximum extra passes in "bounded" mode. Zero selects two.
+	PrecutoverTopupMaxPasses int `json:"precutover_topup_max_passes,omitempty" yaml:"precutover_topup_max_passes,omitempty"`
+
+	// Stop when an extra pass reports strictly fewer changed bytes. Zero selects 2 GiB.
+	PrecutoverTopupConvergedBytes int64 `json:"precutover_topup_converged_bytes,omitempty" yaml:"precutover_topup_converged_bytes,omitempty"`
+
+	// Allow the final import to copy a disk in full with the source VM powered off when its change-tracking cursor is not valid; this can keep the source VM off for hours.
+	AllowFullCopyAtFinalize bool `json:"allow_full_copy_at_finalize" yaml:"allow_full_copy_at_finalize"`
 }
+
+// PrecutoverTopupType is the policy for extra background passes before the cutover of a batch without migration windows.
+type PrecutoverTopupType string
+
+const (
+	// PRECUTOVERTOPUP_OFF runs no bounded top-up: the final import starts after the first background copy, and only a
+	// cutover that a constraint holds repeats the interval resync.
+	PRECUTOVERTOPUP_OFF PrecutoverTopupType = "off"
+
+	// PRECUTOVERTOPUP_BOUNDED runs a bounded number of extra background passes before the final import.
+	PRECUTOVERTOPUP_BOUNDED PrecutoverTopupType = "bounded"
+)
 
 // BatchConstraint is a constraint to be applied to a batch to determine which instances can be migrated.
 type BatchConstraint struct {
@@ -164,6 +190,12 @@ type BatchConstraint struct {
 	MinInstanceBootTime Duration `json:"min_instance_boot_time" yaml:"min_instance_boot_time"`
 }
 
+// ExistingSnapshotsWarning is shown wherever the override allow_existing_snapshots is offered.
+const ExistingSnapshotsWarning = "Snapshots that existed when change tracking was enabled can make background copies miss changed data. Allow existing snapshots only after you confirm, for every VM of the batch with snapshots, that every snapshot was taken after change tracking was last enabled."
+
+// ColdMigrationWarning is shown wherever an override can admit a VM without background import.
+const ColdMigrationWarning = "VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours."
+
 type InstanceRestrictionOverride struct {
 	// Allow migration of instances with unknown OSes.
 	AllowUnknownOS bool `json:"allow_unknown_os" yaml:"allow_unknown_os"`
@@ -171,6 +203,9 @@ type InstanceRestrictionOverride struct {
 	// Allow migration of instances with no IPv4 addresses.
 	AllowNoIPv4 bool `json:"allow_no_ipv4" yaml:"allow_no_ipv4"`
 
-	// Allow migration of instances with no background import support.
+	// Allow migration of instances with no background import support. VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
 	AllowNoBackgroundImport bool `json:"allow_no_background_import" yaml:"allow_no_background_import"`
+
+	// Allow background import of instances that have snapshots. Changes can be missed if a snapshot existed when change tracking was enabled.
+	AllowExistingSnapshots bool `json:"allow_existing_snapshots" yaml:"allow_existing_snapshots"`
 }

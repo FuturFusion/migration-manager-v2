@@ -12,7 +12,6 @@ import (
 type targetService struct {
 	repo TargetRepo
 
-	importCache *util.Cache[string, int]
 	createCache *util.Cache[string, int]
 }
 
@@ -21,34 +20,8 @@ var _ TargetService = &targetService{}
 func NewTargetService(repo TargetRepo) targetService {
 	return targetService{
 		repo:        repo,
-		importCache: util.NewCache[string, int](),
 		createCache: util.NewCache[string, int](),
 	}
-}
-
-func (s targetService) InitImportCache(initial map[string]int) error {
-	return s.importCache.Replace(initial)
-}
-
-func (s targetService) GetCachedImports(targetName string) int {
-	val, _ := s.importCache.Read(targetName)
-	return val
-}
-
-func (s targetService) RecordActiveImport(targetName string) {
-	s.importCache.Write(targetName, 1, func(existingVal, newVal int) int {
-		return existingVal + newVal
-	})
-}
-
-func (s targetService) RemoveActiveImport(targetName string) {
-	s.importCache.Write(targetName, 1, func(existingVal, newVal int) int {
-		if existingVal > 0 {
-			return existingVal - newVal
-		}
-
-		return existingVal
-	})
 }
 
 func (s targetService) InitCreateCache(initial map[string]int) error {
@@ -111,7 +84,9 @@ func (s targetService) GetByName(ctx context.Context, name string) (*Target, err
 	return s.repo.GetByName(ctx, name)
 }
 
-func (s targetService) Update(ctx context.Context, name string, newTarget *Target) error {
+// PrepareUpdate validates a changed target and checks its connectivity. It calls the target, so it must run outside any
+// transaction; Update then stores the result.
+func (s targetService) PrepareUpdate(ctx context.Context, newTarget *Target) error {
 	err := newTarget.Validate()
 	if err != nil {
 		return err
@@ -120,7 +95,12 @@ func (s targetService) Update(ctx context.Context, name string, newTarget *Targe
 	// Reset connectivity status to trigger a scan on update.
 	newTarget.SetExternalConnectivityStatus(api.EXTERNALCONNECTIVITYSTATUS_UNKNOWN)
 
-	err = s.updateTargetConnectivity(ctx, newTarget)
+	return s.updateTargetConnectivity(ctx, newTarget)
+}
+
+// Update stores a target that PrepareUpdate prepared. It makes no call to the target.
+func (s targetService) Update(ctx context.Context, name string, newTarget *Target) error {
+	err := newTarget.Validate()
 	if err != nil {
 		return err
 	}
@@ -174,8 +154,13 @@ func (s targetService) updateTargetConnectivity(ctx context.Context, tgt *Target
 		} else {
 			ctx, cancel := context.WithTimeout(ctx, time.Second*30)
 			defer cancel()
-			// Test the connectivity of this target.
-			tgt.SetExternalConnectivityStatus(api.MapExternalConnectivityStatusToStatus(endpoint.Connect(ctx)))
+			// Test the connectivity of this target, and release the client again.
+			err = endpoint.Connect(ctx)
+			if err == nil {
+				defer func() { _ = endpoint.Disconnect(ctx) }()
+			}
+
+			tgt.SetExternalConnectivityStatus(api.MapExternalConnectivityStatusToStatus(err))
 		}
 	}
 

@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -137,22 +139,7 @@ func sourcesGet(d *Daemon, r *http.Request) response.Response {
 		result := make([]api.Source, 0, len(sources))
 		for _, src := range sources {
 			if src.SourceType == api.SOURCETYPE_NSX_T && recursion > 1 {
-				nsxSource, err := source.NewInternalNSXSourceFrom(src.ToAPI())
-				if err != nil {
-					return response.SmartError(err)
-				}
-
-				err = nsxSource.Connect(r.Context())
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed to connect to source %q: %w", src.Name, err))
-				}
-
-				err = nsxSource.FetchSourceData(r.Context())
-				if err != nil {
-					return response.SmartError(err)
-				}
-
-				b, err := json.Marshal(nsxSource.NSXSourceProperties)
+				b, err := fetchNSXSourceProperties(r.Context(), src)
 				if err != nil {
 					return response.SmartError(err)
 				}
@@ -160,7 +147,11 @@ func sourcesGet(d *Daemon, r *http.Request) response.Response {
 				src.Properties = b
 			}
 
-			apiSrc := src.ToAPI()
+			apiSrc, err := publicSource(src)
+			if err != nil {
+				return response.InternalError(nil)
+			}
+
 			_, apiSrc.Syncing = d.syncCache.Read(src.Name)
 			result = append(result, apiSrc)
 		}
@@ -216,6 +207,11 @@ func sourcesPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	apiSrc.Properties, err = resolveSourceProperties(apiSrc.SourceType, apiSrc.Properties, nil)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
 	src, err := d.source.Create(r.Context(), migration.Source{
 		Name:       apiSrc.Name,
 		SourceType: apiSrc.SourceType,
@@ -251,7 +247,7 @@ func sourcesPost(d *Daemon, r *http.Request) response.Response {
 		metadata["certFingerprint"] = incusTLS.CertFingerprint(src.GetServerCertificate())
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceCreated, r, src.ToAPI(), src.Name))
+	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceCreated, r, sourceForEvent(src), src.Name))
 
 	return response.SyncResponseLocation(true, metadata, "/"+api.APIVersion+"/sources/"+apiSrc.Name)
 }
@@ -284,19 +280,26 @@ func sourceDelete(d *Daemon, r *http.Request) response.Response {
 	name := r.PathValue("name")
 
 	var apiSrc api.Source
+	var sourceID int64
 	err := transaction.Do(r.Context(), func(ctx context.Context) error {
 		src, err := d.source.GetByName(ctx, name)
 		if err != nil {
 			return err
 		}
 
-		apiSrc = src.ToAPI()
+		sourceID = src.ID
+		apiSrc = sourceForEvent(*src)
 
 		return d.source.DeleteByName(ctx, name, d.instance)
 	})
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// Wait for inventory publication outside the transaction (#80, #498).
+	syncLock.Lock()
+	delete(d.inventoryApplied, sourceID)
+	syncLock.Unlock()
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceRemoved, r, apiSrc, apiSrc.Name))
 
@@ -350,28 +353,20 @@ func sourceGet(d *Daemon, r *http.Request) response.Response {
 		recursion = 0
 	}
 
-	src, err := d.source.GetByName(r.Context(), name)
+	stored, err := d.source.GetByName(r.Context(), name)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
+	hash, err := util.EtagHash(stored)
+	if err != nil {
+		return response.InternalError(nil)
+	}
+
+	seed := publicSeed("source", hash)
+	src := *stored
 	if src.SourceType == api.SOURCETYPE_NSX_T && recursion > 0 {
-		nsxSource, err := source.NewInternalNSXSourceFrom(src.ToAPI())
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = nsxSource.Connect(r.Context())
-		if err != nil {
-			return response.SmartError(fmt.Errorf("Failed to connect to source %q: %w", src.Name, err))
-		}
-
-		err = nsxSource.FetchSourceData(r.Context())
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		b, err := json.Marshal(nsxSource.NSXSourceProperties)
+		b, err := fetchNSXSourceProperties(r.Context(), src)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -379,13 +374,36 @@ func sourceGet(d *Daemon, r *http.Request) response.Response {
 		src.Properties = b
 	}
 
-	apiSrc := src.ToAPI()
+	apiSrc, err := publicSource(src)
+	if err != nil {
+		return response.InternalError(nil)
+	}
+
 	_, apiSrc.Syncing = d.syncCache.Read(src.Name)
-	return response.SyncResponseETag(
-		true,
-		apiSrc,
-		src,
-	)
+	return response.SyncResponseETag(true, apiSrc, seed)
+}
+
+// fetchNSXSourceProperties returns fresh properties from the NSX manager.
+// It releases the client's idle connections before returning to the handler.
+func fetchNSXSourceProperties(ctx context.Context, src migration.Source) (json.RawMessage, error) {
+	nsxSource, err := source.NewInternalNSXSourceFrom(src.ToAPI())
+	if err != nil {
+		return nil, err
+	}
+
+	defer nsxSource.Close()
+
+	err = nsxSource.Connect(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to connect to source %q: %w", src.Name, err)
+	}
+
+	err = nsxSource.FetchSourceData(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(nsxSource.NSXSourceProperties)
 }
 
 // swagger:operation PUT /1.0/sources/{name} sources source_put
@@ -432,23 +450,24 @@ func sourcePut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	ctx, trans := transaction.Begin(r.Context())
-	defer func() {
-		rollbackErr := trans.Rollback()
-		if rollbackErr != nil {
-			response.SmartError(fmt.Errorf("Transaction rollback failed: %v, reason: %w", rollbackErr, err))
-		}
-	}()
-
-	currentSource, err := d.source.GetByName(ctx, name)
+	currentSource, err := d.source.GetByName(r.Context(), name)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	// Validate ETag
-	err = util.EtagCheck(r, currentSource)
+	checkedHash, err := util.EtagHash(currentSource)
 	if err != nil {
-		return response.PreconditionFailed(err)
+		return response.SmartError(err)
+	}
+
+	err = util.EtagCheck(r, publicSeed("source", checkedHash))
+	if err != nil {
+		return response.PreconditionFailed(nil)
+	}
+
+	apiSrc.Properties, err = resolveSourceProperties(currentSource.SourceType, apiSrc.Properties, currentSource.Properties)
+	if err != nil {
+		return response.BadRequest(err)
 	}
 
 	src := &migration.Source{
@@ -468,7 +487,102 @@ func sourcePut(d *Daemon, r *http.Request) response.Response {
 		},
 	}
 
-	err = d.source.Update(ctx, name, src, d.instance)
+	credentialSave := false
+	if src.SourceType == api.SOURCETYPE_VMWARE {
+		err = d.source.CheckModifiable(r.Context(), name, d.instance)
+		if errors.Is(err, migration.ErrSourceInActiveBatch) {
+			candidate, ok, candidateErr := migration.CredentialCandidate(*currentSource, *src)
+			if candidateErr != nil {
+				return response.SmartError(fmt.Errorf("Failed updating source %q: %w", apiSrc.Name, candidateErr))
+			}
+
+			if !ok {
+				return response.SmartError(fmt.Errorf("Failed updating source %q: Unable to update source %q: %w", apiSrc.Name, apiSrc.Name, err))
+			}
+
+			src = &candidate
+			credentialSave = true
+		} else if err != nil {
+			return response.SmartError(fmt.Errorf("Failed updating source %q: Unable to update source %q: %w", apiSrc.Name, apiSrc.Name, err))
+		}
+	}
+
+	// Only a refusal that waits already before the test, and that no refusal renews during it, can be stale after a
+	// successful test (#386). The start of the save also makes older worker refusal reports stale once it commits
+	// (#466).
+	var save *sourceSave
+	if src.SourceType == api.SOURCETYPE_VMWARE {
+		save = d.beginSourceSave(name)
+	}
+
+	defer d.finishSourceSave(save, false, nil)
+
+	// The connectivity check calls the source: it runs before the transaction, which holds the only database
+	// connection.
+	err = d.source.PrepareUpdate(r.Context(), src)
+	if err != nil {
+		return response.SmartError(fmt.Errorf("Failed updating source %q: %w", apiSrc.Name, err))
+	}
+
+	if credentialSave {
+		status := src.GetExternalConnectivityStatus()
+		if status == api.EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR {
+			return response.BadRequest(errors.New("VMware refused the login. The source credentials were not changed. Verify the credentials before saving again."))
+		}
+
+		if status != api.EXTERNALCONNECTIVITYSTATUS_OK {
+			return response.BadRequest(fmt.Errorf("The source connectivity check failed (status %s). The source was not changed.", status))
+		}
+
+		var original, prepared api.VMwareProperties
+		err = json.Unmarshal(currentSource.Properties, &original)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		err = json.Unmarshal(src.Properties, &prepared)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if !bytes.Equal(original.ServerCertificate, prepared.ServerCertificate) {
+			return response.BadRequest(errors.New("The source presented another certificate; the source was not changed."))
+		}
+	}
+
+	ctx, trans := transaction.Begin(r.Context())
+	defer func() {
+		rollbackErr := trans.Rollback()
+		if rollbackErr != nil {
+			response.SmartError(fmt.Errorf("Transaction rollback failed: %v, reason: %w", rollbackErr, err))
+		}
+	}()
+
+	// The source must be the one that the request and the check were based on.
+	currentSource, err = d.source.GetByName(ctx, name)
+	if errors.Is(err, migration.ErrNotFound) {
+		return response.PreconditionFailed(fmt.Errorf("Source %q changed during the connectivity check; send the request again", name))
+	}
+
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	currentHash, err := util.EtagHash(currentSource)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	if currentSource.ID != src.ID || currentHash != checkedHash {
+		return response.PreconditionFailed(fmt.Errorf("Source %q changed during the connectivity check; send the request again", name))
+	}
+
+	if credentialSave {
+		err = d.source.UpdateCredentials(ctx, name, src, d.instance)
+	} else {
+		err = d.source.Update(ctx, name, src, d.instance)
+	}
+
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed updating source %q: %w", apiSrc.Name, err))
 	}
@@ -478,11 +592,14 @@ func sourcePut(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(fmt.Errorf("Failed commit transaction: %w", err))
 	}
 
+	tested := src.GetExternalConnectivityStatus() == api.EXTERNALCONNECTIVITYSTATUS_OK && src.SourceType == api.SOURCETYPE_VMWARE
+	d.finishSourceSave(save, true, src)
+
 	// Trigger a scan of this new source for instances.
-	if src.GetExternalConnectivityStatus() == api.EXTERNALCONNECTIVITYSTATUS_OK && src.SourceType == api.SOURCETYPE_VMWARE {
+	if tested {
 		err = d.syncOneSource(r.Context(), *src)
 		if err != nil {
-			return response.SmartError(fmt.Errorf("Failed to initiate sync from source %q: %w", src.Name, err))
+			return response.SmartError(fmt.Errorf("The source was saved, but the inventory sync failed: %w", err))
 		}
 	}
 
@@ -494,7 +611,7 @@ func sourcePut(d *Daemon, r *http.Request) response.Response {
 		metadata["certFingerprint"] = incusTLS.CertFingerprint(src.GetServerCertificate())
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceModified, r, src.ToAPI(), src.Name))
+	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceModified, r, sourceForEvent(*src), src.Name))
 
 	return response.SyncResponseLocation(true, metadata, "/"+api.APIVersion+"/sources/"+apiSrc.Name)
 }
@@ -541,7 +658,7 @@ func sourceSyncPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceSynced, r, src.ToAPI(), src.Name))
+	d.logHandler.SendLifecycle(r.Context(), event.NewSourceEvent(event.SourceSynced, r, sourceForEvent(*src), src.Name))
 
 	return response.EmptySyncResponse
 }
@@ -595,6 +712,8 @@ func sourceDumpPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	defer disconnectSource(ctx, s, "a source dump")
 
 	err = s.Dump(ctx)
 	if err != nil {

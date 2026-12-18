@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	incusAPI "github.com/lxc/incus/v7/shared/api"
 	"github.com/stretchr/testify/require"
 
 	"github.com/FuturFusion/migration-manager/internal/migration"
@@ -24,6 +26,11 @@ func TestQueueAPI_cancel(t *testing.T) {
 		name string
 
 		cleanup          bool
+		cleanupRefused   bool
+		stopErr          error
+		workerAbsent     bool
+		workerForeign    bool
+		workerStopped    bool
 		status           api.MigrationStatusType
 		importStage      migration.ImportStage
 		placementRunning bool
@@ -32,6 +39,7 @@ func TestQueueAPI_cancel(t *testing.T) {
 		wantStatus     api.MigrationStatusType
 		wantCleanup    bool
 		wantPowerOn    bool
+		wantStop       bool
 	}{
 		{
 			name:           "success - cancel early queue entry -- no cleanup, placement stopped",
@@ -59,6 +67,15 @@ func TestQueueAPI_cancel(t *testing.T) {
 			wantStatus:       api.MIGRATIONSTATUS_CANCELED,
 			wantPowerOn:      true,
 			wantHTTPStatus:   http.StatusOK,
+		},
+		{
+			name:           "success - cancel early queue entry -- cleanup refused (instance of another queue entry)",
+			cleanup:        true,
+			cleanupRefused: true,
+			status:         api.MIGRATIONSTATUS_WAITING,
+			wantStatus:     api.MIGRATIONSTATUS_CANCELED,
+			wantCleanup:    true,
+			wantHTTPStatus: http.StatusOK,
 		},
 		{
 			name:           "success - cancel early queue entry -- cleanup, placement stopped",
@@ -102,6 +119,7 @@ func TestQueueAPI_cancel(t *testing.T) {
 			status:           api.MIGRATIONSTATUS_BACKGROUND_IMPORT,
 			wantStatus:       api.MIGRATIONSTATUS_CANCELED,
 			wantCleanup:      true,
+			wantStop:         true,
 			wantHTTPStatus:   http.StatusOK,
 		},
 		{
@@ -132,7 +150,46 @@ func TestQueueAPI_cancel(t *testing.T) {
 			wantStatus:       api.MIGRATIONSTATUS_CANCELED,
 			wantCleanup:      true,
 			wantPowerOn:      true,
+			wantStop:         true,
 			wantHTTPStatus:   http.StatusOK,
+		},
+		{
+			name:           "success - cancel during background import -- no cleanup, worker stopped first",
+			status:         api.MIGRATIONSTATUS_BACKGROUND_IMPORT,
+			wantStatus:     api.MIGRATIONSTATUS_CANCELED,
+			wantStop:       true,
+			wantHTTPStatus: http.StatusOK,
+		},
+		{
+			name:           "success - cancel during background import -- worker instance absent",
+			status:         api.MIGRATIONSTATUS_BACKGROUND_IMPORT,
+			workerAbsent:   true,
+			wantStatus:     api.MIGRATIONSTATUS_CANCELED,
+			wantHTTPStatus: http.StatusOK,
+		},
+		{
+			name:           "error - foreign instance cannot confirm the worker stop",
+			status:         api.MIGRATIONSTATUS_BACKGROUND_IMPORT,
+			workerForeign:  true,
+			wantStatus:     api.MIGRATIONSTATUS_BACKGROUND_IMPORT,
+			wantHTTPStatus: http.StatusInternalServerError,
+		},
+		{
+			name:           "success - cancel during final import -- stopped instance, no stop",
+			status:         api.MIGRATIONSTATUS_FINAL_IMPORT,
+			workerStopped:  true,
+			wantStatus:     api.MIGRATIONSTATUS_CANCELED,
+			wantHTTPStatus: http.StatusOK,
+		},
+		{
+			name:             "error - cancel during final import -- worker stop fails, entry unchanged",
+			cleanup:          true,
+			placementRunning: true,
+			status:           api.MIGRATIONSTATUS_FINAL_IMPORT,
+			stopErr:          fmt.Errorf("agent unreachable"),
+			wantStatus:       api.MIGRATIONSTATUS_FINAL_IMPORT,
+			wantStop:         true,
+			wantHTTPStatus:   http.StatusInternalServerError,
 		},
 		{
 			name:           "error - queue entry already finished, no cleanup",
@@ -153,6 +210,7 @@ func TestQueueAPI_cancel(t *testing.T) {
 
 	defaultTargetEndpoint := func(api.Target) (migration.TargetEndpoint, error) {
 		return &mock.TargetEndpointMock{
+			DisconnectFunc:             func(context.Context) error { return nil },
 			ConnectFunc:                func(ctx context.Context) error { return nil },
 			IsWaitingForOIDCTokensFunc: func() bool { return false },
 			DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
@@ -233,7 +291,15 @@ func TestQueueAPI_cancel(t *testing.T) {
 			_, err = d.queue.CreateEntry(t.Context(), q)
 			require.NoError(t, err)
 
+			owner, err := target.OwnerOf(q)
+			require.NoError(t, err)
+
+			before, err := d.queue.GetByInstanceUUID(t.Context(), queueUUID)
+			require.NoError(t, err)
+
 			var ranCleanup bool
+			var ranStop bool
+			var ranLookup bool
 			origTarget := target.NewTarget
 			origSource := source.NewVMSource
 			defer func() {
@@ -242,26 +308,76 @@ func TestQueueAPI_cancel(t *testing.T) {
 			}()
 
 			target.NewTarget = func(tgt api.Target) (target.Target, error) {
+				var projectSet, lookedUp bool
 				return &target.TargetMock{
 					TimeoutFunc:    func() time.Duration { return time.Second },
 					GetNameFunc:    func() string { return tgt.Name },
 					ConnectFunc:    func(ctx context.Context) error { return nil },
-					SetProjectFunc: func(project string) error { return nil },
-					CleanupVMFunc: func(ctx context.Context, name string, requireWorkerVolume bool) error {
+					DisconnectFunc: func(ctx context.Context) error { return nil },
+					SetProjectFunc: func(project string) error {
+						require.Equal(t, q.Placement.TargetProject, project)
+						projectSet = true
+						return nil
+					},
+					GetInstanceFunc: func(name string) (*incusAPI.Instance, string, error) {
+						require.True(t, projectSet)
+						lookedUp = true
+						ranLookup = true
+						require.Equal(t, q.Placement.TargetName, tgt.Name)
+						require.Equal(t, inst.GetName(), name)
+						if tc.workerAbsent {
+							return nil, "", incusAPI.StatusErrorf(http.StatusNotFound, "Instance not found")
+						}
+
+						vm := &incusAPI.Instance{InstancePut: incusAPI.InstancePut{Config: map[string]string{"user.migration_owner": owner.ID}}, StatusCode: incusAPI.Running}
+						if tc.workerForeign {
+							vm.Config["user.migration_owner"] = "other"
+						}
+
+						if tc.workerStopped {
+							vm.StatusCode = incusAPI.Stopped
+						}
+
+						return vm, "", nil
+					},
+					ExecCheckedFunc: func(ctx context.Context, instanceName string, cmd []string) error {
+						require.True(t, lookedUp)
+						require.Equal(t, inst.GetName(), instanceName)
+						require.Equal(t, []string{"systemctl", "stop", "migration-manager-worker.service"}, cmd)
+						require.True(t, tc.wantStop)
+						ranStop = true
+
+						// The worker stops before the entry changes.
+						entry, err := d.queue.GetByInstanceUUID(t.Context(), queueUUID)
+						require.NoError(t, err)
+						require.Equal(t, tc.status, entry.MigrationStatus)
+						return tc.stopErr
+					},
+					CleanupVMFunc: func(ctx context.Context, name string, owner target.Owner, requireWorkerVolume bool) error {
+						require.NotEmpty(t, owner.ID)
+						require.False(t, requireWorkerVolume)
 						require.True(t, tc.wantCleanup)
 						ranCleanup = true
+						if tc.cleanupRefused {
+							return fmt.Errorf("Cleanup refused for instance %q: %w", name, target.ErrOwnershipRefused)
+						}
+
 						return nil
 					},
 				}, nil
 			}
 
 			var ranPowerOn bool
+			connect, disconnect := trackSourceConnections(t)
 			source.NewVMSource = func(s api.Source) (source.Source, error) {
 				return &source.SourceMock{
-					TimeoutFunc: func() time.Duration { return time.Second },
-					GetNameFunc: func() string { return s.Name },
-					ConnectFunc: func(ctx context.Context) error { return nil },
-					PowerOnVMFunc: func(ctx context.Context, name string) error {
+					TimeoutFunc:    func() time.Duration { return time.Second },
+					GetNameFunc:    func() string { return s.Name },
+					ConnectFunc:    connect,
+					DisconnectFunc: disconnect,
+					IsRunningFunc:  func(context.Context, uuid.UUID) (bool, error) { return false, nil },
+					PowerOnVMFunc: func(ctx context.Context, instUUID uuid.UUID) error {
+						require.Equal(t, queueUUID, instUUID)
 						require.True(t, tc.wantPowerOn)
 						ranPowerOn = true
 						return nil
@@ -275,7 +391,40 @@ func TestQueueAPI_cancel(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantStatus, resultQueue.MigrationStatus)
 			require.Equal(t, tc.wantPowerOn, ranPowerOn)
+			if tc.wantPowerOn {
+				require.Equal(t, migration.RestoreOwed, resultQueue.Obligations)
+			}
+
 			require.Equal(t, tc.wantCleanup, ranCleanup)
+			require.Equal(t, tc.wantStop, ranStop)
+			if tc.wantStop || tc.workerAbsent || tc.workerForeign || tc.workerStopped {
+				require.True(t, ranLookup)
+			}
+
+			if tc.cleanupRefused {
+				require.Equal(t, "target state uncertain: verify it", resultQueue.MigrationStatusMessage)
+			}
+
+			if tc.stopErr != nil || tc.workerForeign {
+				require.Equal(t, before, resultQueue)
+			}
 		})
 	}
+}
+
+func TestQueueAPI_cancelMissingEntry(t *testing.T) {
+	d := daemonSetup(t)
+	client, srvURL := startTestDaemon(t, d, []APIEndpoint{queueCancelCmd}, nil)
+
+	origTarget := target.NewTarget
+	defer func() { target.NewTarget = origTarget }()
+	target.NewTarget = func(tgt api.Target) (target.Target, error) {
+		t.Errorf("No target is needed to cancel a missing entry")
+		return nil, fmt.Errorf("unexpected target")
+	}
+
+	statusCode, body := probeAPI(t, client, http.MethodPost, srvURL+"/1.0/queue/"+uuid.New().String()+"/:cancel", nil, nil)
+	require.Equal(t, http.StatusBadRequest, statusCode)
+	require.Contains(t, body, "Not found")
+	require.NotContains(t, body, "migration worker")
 }

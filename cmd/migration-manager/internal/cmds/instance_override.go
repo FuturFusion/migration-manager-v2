@@ -158,6 +158,9 @@ func (c *cmdInstanceOverrideUpdate) Command() *cobra.Command {
 func (c *cmdInstanceOverrideUpdate) helpTemplate() string {
 	return `### This is a YAML representation of instance override configuration.
 ### Any line starting with a '# will be ignored.
+###
+### ignore_restrictions:
+### ` + api.ColdMigrationWarning + `
 ###`
 }
 
@@ -215,6 +218,10 @@ func (c *cmdInstanceOverrideUpdate) Run(cmd *cobra.Command, args []string) error
 	_, _, err = c.global.doHTTPRequestV1("/instances/"+UUIDString+"/override", http.MethodPut, "", content)
 	if err != nil {
 		return err
+	}
+
+	if newdata.IgnoreRestrictions {
+		cmd.PrintErrln("Warning: " + api.ColdMigrationWarning)
 	}
 
 	return nil

@@ -70,7 +70,7 @@ Some batch properties cannot be modified once the batch has started, or once any
 | `placement.target_project`  | Default migration target project (can be overridden by placement scriptlet)                                     | string          | `default`              |
 | `placement.storage_pool`    | Default migration target storage pool (can be overridden by placement scriptlet)                                | string          | `default`              |
 | `force_conflict_resolution` | Ignore all recoverable conflicts. May result in migration proceeding with an out-of-date instance configuration | true/false      | false                  |
-| `migration_network`         | Override the network on the target used by instances during migration                                           | list            |                        |
+| `migration_network`         | The migration worker uses the migration network matching both the target and project, or a NIC from the project's effective `default` profile if no entry matches. | list            |                        |
 | `sync_limit`                | Maximum number of instances in this batch that can concurrently perform a background sync (0 for unlimited)     | number          | 0                      |
 
 #### Migration network configuration
@@ -90,8 +90,12 @@ Some batch properties cannot be modified once the batch has started, or once any
 | `rerun_scriptlets`               | Rerun the placement scriptlet when retrying migration                               | true/false                        | false            |
 | `placement_scriptlet`            | Scriptlet to determine target placement on a per-instance basis                     | scriptlet                         |                  |
 | `post_migration_retries`         | Number of times to retry migration for a queue entry before failing                 | number (0 for never)              | 0                |
-| `background_sync_interval`       | How often to top-up a migrating instance's data while awaiting the migration window | number(h/m/s) (empty for never)   | 10m (10 minutes) |
-| `final_background_sync_limit`    | Limit before the migration window starts that the last data top-up will occur       | number(h/m/s) (empty for never)   | 10m (10 minutes) |
+| `background_sync_interval`       | Minimum wait after a successful background copy finishes before an interval top-up  | positive duration (h/m/s)         | 10m (10 minutes) |
+| `final_background_sync_limit`    | Minimum time from top-up dispatch to window start. No final top-up is guaranteed.   | positive duration <= interval     | 10m (10 minutes) |
+| `precutover_topup`               | Enable extra background passes before cutover in batches without migration windows  | empty, `off`, `bounded`           | `off`            |
+| `precutover_topup_max_passes`    | Maximum extra passes, including interval resyncs while a constraint blocks cutover  | integer >= 0 (0 uses the default) | 2                |
+|`precutover_topup_converged_bytes`| Stop early when an extra pass reports strictly fewer changed bytes than this value  | integer >= 0 (0 uses the default) | 2147483648       |
+| `allow_full_copy_at_finalize`    | Let the final import copy a disk in full with the source VM powered off when its change-tracking cursor is not valid; this can keep the source VM off for hours. It does not admit a VM, and the instance restriction overrides do not set it | true/false | false |
 | `instance_restriction_overrides` | Limit before the migration window starts that the last data top-up will occur       |                                   |                  |
 | `incus_agent`                    | Incus agent settings to apply to migrated guests                                    | object                            | null             |
 
@@ -119,10 +123,21 @@ Settings apply during migration and cannot be changed while instances are migrat
 | :---                         | :---                                                                                | :---            | :---    |
 | `allow_unknown_os`           | Whether to unblock migration for instances with an unknown OS                       | true/false      | false   |
 | `allow_no_ipv4`              | Whether to unblock migration for instances with assigned NICs but no detected IPs   | true/false      | false   |
-| `allow_no_background_import` | Whether to unblock migration for instances that do not support background sync      | true/false      | false   |
+| `allow_no_background_import` | Whether to unblock migration for instances that do not support background sync (see the warning below) | true/false | false |
+| `allow_existing_snapshots` | Whether to allow background import of instances that have snapshots (see the warning below) | true/false | false |
 
 ```{note}
 Enabling `instance_restriction_overrides` may result in incomplete migrations.
+```
+
+```{warning}
+This applies to `allow_no_background_import` and to the instance override `ignore_restrictions`.
+VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
+```
+
+```{warning}
+This applies to `allow_existing_snapshots`.
+Snapshots that existed when change tracking was enabled can make background copies miss changed data. Allow existing snapshots only after you confirm, for every VM of the batch with snapshots, that every snapshot was taken after change tracking was last enabled.
 ```
 
 #### Placement scriptlet

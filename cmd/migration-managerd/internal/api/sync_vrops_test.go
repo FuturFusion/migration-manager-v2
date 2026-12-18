@@ -194,6 +194,7 @@ func TestVROpsManualSync(t *testing.T) {
 			return source.NewInternalVROpsSourceFrom(s)
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &src))
 		require.NoError(t, d.source.Update(t.Context(), src.Name, &src, d.instance))
 		persisted, err := d.source.GetByName(t.Context(), src.Name)
 		require.NoError(t, err)
@@ -230,6 +231,7 @@ func TestVROpsManualSync(t *testing.T) {
 			return checkedClient, err
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &renamed))
 		require.NoError(t, d.source.Update(t.Context(), src.Name, &renamed, d.instance))
 		require.NotNil(t, checkedClient)
 		require.False(t, checkedClient.IsConnected())
@@ -245,6 +247,7 @@ func TestVROpsManualSync(t *testing.T) {
 		properties.Endpoint += "/"
 		renamed.Properties, err = json.Marshal(properties)
 		require.NoError(t, err)
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &renamed))
 		require.NoError(t, d.source.Update(t.Context(), renamed.Name, &renamed, d.instance))
 		saved, err = d.instance.GetByUUID(t.Context(), instance.UUID)
 		require.NoError(t, err)
@@ -261,6 +264,7 @@ func TestVROpsManualSync(t *testing.T) {
 			}, nil
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &renamed))
 		require.NoError(t, d.source.Update(t.Context(), renamed.Name, &renamed, d.instance))
 		saved, err = d.instance.GetByUUID(t.Context(), instance.UUID)
 		require.NoError(t, err)
@@ -273,6 +277,7 @@ func TestVROpsManualSync(t *testing.T) {
 			return source.NewInternalVROpsSourceFrom(s)
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &restored))
 		require.NoError(t, d.source.Update(t.Context(), renamed.Name, &restored, d.instance))
 		require.NoError(t, d.syncOneSource(t.Context(), restored))
 	})
@@ -301,11 +306,12 @@ func TestVROpsManualSync(t *testing.T) {
 			}, nil
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &unreachable))
 		require.NoError(t, d.source.Update(t.Context(), src.Name, &unreachable, d.instance))
 		warnings = applyVROpsMonitoring(t.Context(), migration.Sources{unreachable, other}, bySource)
 		require.NotEmpty(t, warnings)
 		require.Equal(t, "other", bySource["src"][instance.UUID].Properties.Monitoring.Source)
-		warnings, err = d.syncSourceData(t.Context(), bySource, nil, migration.Sources{unreachable, other})
+		warnings, _, err = d.syncSourceData(t.Context(), inventoryReads(t, d, "src"), bySource, nil, nil, migration.Sources{unreachable, other})
 		require.NoError(t, err)
 		require.NotEmpty(t, warnings)
 		after, err = d.instance.GetByUUID(t.Context(), instance.UUID)
@@ -342,9 +348,10 @@ func TestVROpsManualSync(t *testing.T) {
 			return source.NewInternalVROpsSourceFrom(s)
 		}
 
+		require.NoError(t, d.source.PrepareUpdate(t.Context(), &updated))
 		require.NoError(t, d.source.Update(t.Context(), updated.Name, &updated, d.instance))
 		require.ErrorContains(t, d.syncOneSource(t.Context(), *collectedFrom), "changed during collection")
-		warnings, err := d.syncSourceData(t.Context(), bySource, nil, migration.Sources{*collectedFrom})
+		warnings, _, err := d.syncSourceData(t.Context(), inventoryReads(t, d, "src"), bySource, nil, nil, migration.Sources{*collectedFrom})
 		require.NoError(t, err)
 		require.NotEmpty(t, warnings)
 		after, err := d.instance.GetByUUID(t.Context(), instance.UUID)

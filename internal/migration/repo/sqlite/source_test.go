@@ -118,6 +118,32 @@ func TestSourceDatabaseActions(t *testing.T) {
 	// Can't add a duplicate source.
 	_, err = source.Create(ctx, commonSourceB)
 	require.ErrorIs(t, err, migration.ErrConstraintViolation)
+
+	// Preserve unknown fields, large numbers and omitted defaults.
+	original := []byte(`{"other":{"n":9007199254740993},"connectivity_status":"OK"}`)
+	commonSourceB.Properties = original
+	require.NoError(t, source.Update(ctx, commonSourceB.Name, commonSourceB))
+
+	changed, err := source.MarkLoginRefused(ctx, commonSourceB.Name, append([]byte(" "), original...))
+	require.NoError(t, err)
+	require.False(t, changed)
+	changed, err = source.MarkLoginRefused(ctx, commonSourceA.Name, original)
+	require.NoError(t, err)
+	require.False(t, changed)
+	changed, err = source.MarkLoginRefused(ctx, commonSourceB.Name, original)
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = source.MarkLoginRefused(ctx, commonSourceB.Name, original)
+	require.NoError(t, err)
+	require.False(t, changed)
+
+	got, err := source.GetByName(ctx, commonSourceB.Name)
+	require.NoError(t, err)
+	require.Equal(t, commonSourceB.ID, got.ID)
+	require.JSONEq(t, `{"connectivity_status":"Authentication error","other":{"n":9007199254740993}}`, string(got.Properties))
+
+	// JSONEq reads numbers as float64; the exact digits prove that the large number is not rounded.
+	require.Contains(t, string(got.Properties), `"n":9007199254740993`)
 }
 
 func newVMwareSource(name string, trustedFingerprint string, endpoint string, user string, password string) migration.Source {

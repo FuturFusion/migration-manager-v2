@@ -26,10 +26,15 @@ IPs
 IPv
 JSON
 keypair
+KiB
+MiB
 lang
 LLMs
 Lifecycle
 MacOS
+NBD
+NBDSSL
+NFC
 NIC
 NICs
 NSX
@@ -37,6 +42,7 @@ OIDC
 PEM
 OpenFGA
 OpenMetrics
+OpenVDDK
 pre
 preseed
 PKCS
@@ -57,6 +63,7 @@ virtio
 VDDK
 VirtIO
 VIX
+VixDiskLib
 VLAN
 VM
 VMs

@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	incusAPI "github.com/lxc/incus/v7/shared/api"
@@ -13,7 +16,6 @@ import (
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
-	"github.com/FuturFusion/migration-manager/internal/source"
 	"github.com/FuturFusion/migration-manager/internal/target"
 	"github.com/FuturFusion/migration-manager/internal/transaction"
 	"github.com/FuturFusion/migration-manager/shared/api"
@@ -143,6 +145,7 @@ func queueRootGet(d *Daemon, r *http.Request) response.Response {
 
 		if recursion == 1 {
 			result = make([]api.QueueEntry, 0, len(queueItems))
+			sources := migration.QueueViewSources(ctx, d.source)
 			for _, queueItem := range queueItems {
 				instance, err := d.instance.GetByUUID(ctx, queueItem.InstanceUUID)
 				if err != nil {
@@ -168,7 +171,7 @@ func queueRootGet(d *Daemon, r *http.Request) response.Response {
 					migrationWindow = &migration.Window{}
 				}
 
-				result = append(result, queueItem.ToAPI(instance.GetName(), d.queueHandler.LastWorkerUpdate(queueItem.InstanceUUID), *migrationWindow))
+				result = append(result, queueItem.ToAPIViewWithSource(*instance, d.queueHandler.LastWorkerUpdate(queueItem.InstanceUUID), *migrationWindow, sources))
 			}
 
 			return nil
@@ -250,7 +253,7 @@ func queueGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	var queueItem *migration.QueueEntry
-	var instanceName string
+	var view api.QueueEntry
 	var migrationWindow *migration.Window
 	err = transaction.Do(r.Context(), func(ctx context.Context) error {
 		instance, err := d.instance.GetByUUID(ctx, UUID)
@@ -277,19 +280,18 @@ func queueGet(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
-		instanceName = instance.GetName()
+		if migrationWindow == nil {
+			migrationWindow = &migration.Window{}
+		}
 
+		view = queueItem.ToAPIViewWithSource(*instance, d.queueHandler.LastWorkerUpdate(queueItem.InstanceUUID), *migrationWindow, migration.QueueViewSources(ctx, d.source))
 		return nil
 	})
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	if migrationWindow == nil {
-		migrationWindow = &migration.Window{}
-	}
-
-	return response.SyncResponseETag(true, queueItem.ToAPI(instanceName, d.queueHandler.LastWorkerUpdate(queueItem.InstanceUUID), *migrationWindow), queueItem)
+	return response.SyncResponseETag(true, view, queueItem)
 }
 
 // swagger:operation DELETE /1.0/queue/{uuid} queue queue_delete
@@ -344,7 +346,7 @@ func queueDelete(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		apiQueue = q.ToAPI(instance.GetName(), d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window)
+		apiQueue = q.ToAPIViewWithSource(*instance, d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window, migration.QueueViewSources(ctx, d.source))
 
 		return d.queue.DeleteByUUID(ctx, queueUUID)
 	})
@@ -362,6 +364,7 @@ func queueDelete(d *Daemon, r *http.Request) response.Response {
 //	Cancels the queue entry
 //
 //	Cancels migration for the queue entry.
+//	While settling, metadata.message is "Canceled. The source restore completes after the settle time."
 //
 //	---
 //	produces:
@@ -379,110 +382,267 @@ func queueDelete(d *Daemon, r *http.Request) response.Response {
 //	    x-example: "1"
 //	responses:
 //	  "200":
-//	    $ref: "#/responses/EmptySyncResponse"
+//	    $ref: "#/responses/RestoreResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
+//	  "503":
+//	    description: Another operation owns a queue entry
 func queueCancel(d *Daemon, r *http.Request) response.Response {
-	// Exclusively grab the worker lock so migration actions don't interfere.
-	workerLock.Lock()
-	defer workerLock.Unlock()
-
 	uuidStr := r.PathValue("uuid")
 	queueUUID, err := uuid.Parse(uuidStr)
 	if err != nil {
 		return response.BadRequest(err)
 	}
 
+	// FormValue reads a form body: a slow client must not hold the worker lock meanwhile.
 	cleanup := r.FormValue("cleanup") == "1"
 
-	var src *migration.Source
-	var location string
-	var apiQueue api.QueueEntry
-	var tgt *migration.Target
-	err = transaction.Do(r.Context(), func(ctx context.Context) error {
-		q, begunFinalSteps, err := d.queue.CancelByUUID(ctx, queueUUID)
-		if err != nil {
-			return err
-		}
-
-		inst, err := d.instance.GetByUUID(ctx, queueUUID)
-		if err != nil {
-			return err
-		}
-
-		if q.Placement.Running && begunFinalSteps {
-			location = inst.Properties.Location
-			src, err = d.source.GetByName(ctx, inst.Source)
-			if err != nil {
-				return err
-			}
-		}
-
-		if cleanup && q.Placement.TargetName != "" {
-			tgt, err = d.target.GetByName(ctx, q.Placement.TargetName)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Use an empty window since the queue entry is cancelled.
-		apiQueue = q.ToAPI(inst.GetName(), d.queueHandler.LastWorkerUpdate(q.InstanceUUID), migration.Window{})
-
-		return nil
-	})
+	workerLock.Lock()
+	c, err := d.queue.BeginCancellation(r.Context(), queueUUID, migration.OwnerCancel)
+	workerLock.Unlock()
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	if cleanup && tgt != nil {
-		t, err := target.NewTarget(tgt.ToAPI())
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		ctx, cancel := context.WithTimeout(r.Context(), t.Timeout())
-		defer cancel()
-		err = t.Connect(ctx)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = t.SetProject(apiQueue.Placement.TargetProject)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = t.CleanupVM(ctx, apiQueue.InstanceName, false)
-		if err != nil && !incusAPI.StatusErrorCheck(err, http.StatusNotFound) {
-			return response.SmartError(err)
-		}
+	// Finish the commit and any owed recovery even if the client disconnects.
+	ctx := context.WithoutCancel(r.Context())
+	inst, err := d.instance.GetByUUID(ctx, queueUUID)
+	if err == nil {
+		err = c.Commit(ctx, cleanup, d.stopCopyingWorker)
 	}
 
-	if src != nil {
-		is, err := source.NewVMSource(src.ToAPI())
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = is.Connect(r.Context())
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		// Try to power on the VM in case it was powered off during migration.
-		err = is.PowerOnVM(r.Context(), location)
-		if err != nil {
-			return response.SmartError(err)
-		}
+	if err != nil {
+		c.Release()
+		return response.SmartError(err)
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewQueueEntryEvent(event.QueueEntryCanceled, r, apiQueue, apiQueue.InstanceUUID))
+	err = d.finishCancellation(ctx, c, c.Entry().Obligations, 0)
+	q := c.Entry()
+	view := q.ToAPIViewWithSource(*inst, d.queueHandler.LastWorkerUpdate(queueUUID), migration.Window{}, migration.QueueViewSources(ctx, d.source))
+	c.Release()
+	d.logHandler.SendLifecycle(ctx, event.NewQueueEntryEvent(event.QueueEntryCanceled, r, view, queueUUID))
+	if err != nil {
+		slog.Error("Cancellation incomplete", slog.String("instance", queueUUID.String()), slog.Any("error", err))
+		return response.InternalError(errors.New(migration.PendingCancellation))
+	}
+
+	if q.Obligations == migration.RestoreOwed {
+		return settlingResponse("Canceled. The source restore completes after the settle time.")
+	}
 
 	return response.EmptySyncResponse
+}
+
+func settlingResponse(message string) response.Response {
+	return response.SyncResponse(true, map[string]string{"state": "settling", "message": message})
+}
+
+// The worker stops its readers and removes its VMware snapshot before exiting.
+// Allow for the worker lookup and systemd's wait of up to 90 seconds (#528).
+const copyingWorkerStopTimeout = 2 * time.Minute
+
+func (d *Daemon) stopCopyingWorker(ctx context.Context, q migration.QueueEntry, fence func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, copyingWorkerStopTimeout)
+	defer cancel()
+	it, vm, name, err := d.workerVM(ctx, q, "stop migration worker on")
+	if err != nil {
+		return err
+	}
+
+	defer disconnectTarget(ctx, it)
+	if vm == nil || vm.StatusCode == incusAPI.Stopped {
+		return nil
+	}
+
+	err = fence()
+	if err != nil {
+		return err
+	}
+
+	return it.ExecChecked(ctx, name, []string{"systemctl", "stop", "migration-manager-worker.service"})
+}
+
+// A kept VM suppresses restore even if the separate volume replay needs a retry.
+func (d *Daemon) cleanupCanceled(ctx context.Context, c *migration.Cancellation, budget time.Duration) (target.CleanupResult, error) {
+	q := c.Entry()
+	replay := c.ReplayVolumes()
+	recordCtx := ctx
+	lookupCtx, stop := context.WithTimeout(ctx, workerRecoveryLookupTimeout)
+	defer stop()
+	inst, err := d.instance.GetByUUID(lookupCtx, q.InstanceUUID)
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	owner, err := target.OwnerOf(q)
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	tgt, err := d.target.GetByName(lookupCtx, q.Placement.TargetName)
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	it, err := target.NewTarget(tgt.ToAPI())
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	ctx, cancel := stageContext(ctx, it.Timeout(), budget)
+	defer cancel()
+	err = it.Connect(ctx)
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	defer disconnectTarget(ctx, it)
+	err = it.SetProject(q.Placement.TargetProject)
+	if err != nil {
+		return target.CleanupRetry, err
+	}
+
+	err = cleanupTargetVM(ctx, it, inst.GetName(), q.Placement, owner, q.Obligations&migration.RequireWorkerVolume != 0)
+	outcome := target.CleanupOutcome(err)
+	if outcome == target.CleanupRetry {
+		return outcome, err
+	}
+
+	if outcome == target.CleanupUncertain {
+		message := "target state uncertain: verify it"
+		if q.Obligations&migration.RestoreOwed != 0 {
+			message += ". This pass skipped source restore. Verify the source power state."
+		}
+
+		slog.Warn("Cancel cleanup refused: target state uncertain", slog.String("instance", inst.GetName()), slog.String("message", message))
+		bits := migration.RestoreOwed
+		if !replay {
+			bits |= migration.CleanupOwed | migration.RequireWorkerVolume
+		}
+
+		err = d.completeCancellation(recordCtx, c, bits, message)
+		if err != nil {
+			return outcome, err
+		}
+	}
+
+	if !replay {
+		return outcome, nil
+	}
+
+	// Only reconstruct disks when the VM is gone. Always discover by owner,
+	// even after a refusal or a failure on the first reconstructed disk.
+	var pending error
+	if outcome == target.CleanupDone {
+		err = it.CleanupCreationVolumes(ctx, *inst, q.Placement, owner, "")
+		if !errors.Is(err, target.ErrOwnershipRefused) {
+			pending = err
+		}
+	}
+
+	volumes, err := it.FindOwnedVolumes(ctx, owner)
+	if err != nil {
+		return outcome, errors.Join(pending, err)
+	}
+
+	for _, vol := range volumes {
+		err = it.DeleteOwnedVolume(ctx, owner, vol)
+		if !errors.Is(err, target.ErrOwnershipRefused) {
+			pending = errors.Join(pending, err)
+		}
+
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	return outcome, errors.Join(pending, ctx.Err())
+}
+
+func (d *Daemon) completeCancellation(ctx context.Context, c *migration.Cancellation, bits int, message string) error {
+	write, cancel := context.WithTimeout(ctx, workerRecoveryLookupTimeout)
+	defer cancel()
+	err := c.Complete(write, bits, message)
+	if err == nil && bits&migration.RestoreOwed != 0 {
+		d.watchdogState().sourceOff(restoreFor(c.Entry()))
+	}
+
+	return err
+}
+
+// Retry together so restore can use fresh proof that the target VM is gone.
+// Separate backoffs can keep the two duties on different passes indefinitely.
+func (w *workerWatchdog) deferRestoreForCleanup(key restoreKey) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	now := watchdogNow()
+	retryAt := w.retryAfter[retryKey{key, migration.CleanupOwed}]
+	if !retryAt.After(now) {
+		retryAt = now.Add(5 * time.Minute)
+	}
+
+	w.retryAfter[retryKey{key, migration.RestoreOwed}] = retryAt
+}
+
+// An explicit request runs every duty. Reconciliation passes only the duties due now.
+func (d *Daemon) finishCancellation(ctx context.Context, c *migration.Cancellation, work int, budget time.Duration) error {
+	q := c.Entry()
+	key := restoreFor(q)
+	w := d.watchdogState()
+	var pending error
+	vmGone := false
+	if work&migration.CleanupOwed != 0 {
+		outcome, err := d.cleanupCanceled(ctx, c, budget)
+		var volumeErr *target.VolumeCleanupError
+		vmGone = outcome == target.CleanupDone ||
+			(outcome == target.CleanupRetry && errors.As(err, &volumeErr))
+
+		if err == nil && outcome != target.CleanupRetry && c.Entry().Obligations&migration.CleanupOwed != 0 {
+			err = d.completeCancellation(ctx, c, migration.CleanupOwed|migration.RequireWorkerVolume, "")
+		}
+
+		w.recordResult(key, migration.CleanupOwed, err)
+		if outcome == target.CleanupUncertain {
+			// If the suppression write failed, retry cleanup before permitting a restore.
+			if c.Entry().Obligations&migration.RestoreOwed != 0 {
+				w.recordResult(key, migration.RestoreOwed, err)
+			}
+
+			return err
+		}
+
+		pending = err
+	}
+
+	if work&migration.RestoreOwed != 0 {
+		// Cleanup may be in backoff. Require proof from this pass.
+		if c.Entry().Obligations&migration.CleanupOwed != 0 && !vmGone {
+			const reason = "Source restore deferred until the target VM is confirmed absent"
+			if pending == nil {
+				pending = errors.New(reason)
+			} else {
+				slog.Warn(reason, slog.String("instance", q.InstanceUUID.String()))
+			}
+
+			w.deferRestoreForCleanup(key)
+			return pending
+		}
+
+		state, err := d.observeRestore(ctx, q, budget)
+		if state == restoreComplete {
+			err = d.completeCancellation(ctx, c, migration.RestoreOwed, "")
+		}
+
+		w.recordResult(key, migration.RestoreOwed, err)
+		pending = errors.Join(pending, err)
+	}
+
+	return pending
 }
 
 // swagger:operation POST /1.0/queue/{uuid}/:retry queue queue_retry
@@ -510,19 +670,26 @@ func queueCancel(d *Daemon, r *http.Request) response.Response {
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func queueRetry(d *Daemon, r *http.Request) response.Response {
-	// Exclusively grab the worker lock so migration actions don't interfere.
-	workerLock.Lock()
-	defer workerLock.Unlock()
-
 	uuidStr := r.PathValue("uuid")
 	queueUUID, err := uuid.Parse(uuidStr)
 	if err != nil {
 		return response.BadRequest(err)
 	}
 
+	// The placement scriptlet runs before the worker lock and any transaction: a slow scriptlet must not stop the
+	// workers or hold the only database connection.
+	plan, err := d.queue.PrepareRetry(r.Context(), queueUUID, d.network)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// Exclusively grab the worker lock so migration actions don't interfere.
+	workerLock.Lock()
+	defer workerLock.Unlock()
+
 	var apiQueue api.QueueEntry
 	err = transaction.Do(r.Context(), func(ctx context.Context) error {
-		q, err := d.queue.RetryByUUID(ctx, queueUUID, d.network)
+		q, err := d.queue.ApplyRetry(ctx, plan, d.network)
 		if err != nil {
 			return err
 		}
@@ -541,7 +708,7 @@ func queueRetry(d *Daemon, r *http.Request) response.Response {
 			window = &migration.Window{}
 		}
 
-		apiQueue = q.ToAPI(inst.GetName(), d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window)
+		apiQueue = q.ToAPIViewWithSource(*inst, d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window, migration.QueueViewSources(ctx, d.source))
 
 		return nil
 	})
@@ -596,6 +763,17 @@ func queueResolve(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
+		// Not while an operation owns the entry. The lookup does not wait: this transaction holds the database.
+		err = d.owners.Busy(q.InstanceUUID)
+		if err != nil {
+			return fmt.Errorf("Cannot resolve queue entry %q: %w", q.InstanceUUID, err)
+		}
+
+		err = q.CheckMutation(ctx, d.batch)
+		if err != nil {
+			return err
+		}
+
 		if q.MigrationStatus != api.MIGRATIONSTATUS_CONFLICT {
 			return fmt.Errorf("Queue entry %q has no conflict", q.InstanceUUID)
 		}
@@ -626,7 +804,7 @@ func queueResolve(d *Daemon, r *http.Request) response.Response {
 			window = &migration.Window{}
 		}
 
-		apiQueue = q.ToAPI(inst.GetName(), d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window)
+		apiQueue = q.ToAPIViewWithSource(*inst, d.queueHandler.LastWorkerUpdate(q.InstanceUUID), *window, migration.QueueViewSources(ctx, d.source))
 
 		return nil
 	})

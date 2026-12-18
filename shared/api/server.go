@@ -27,6 +27,15 @@ const (
 )
 
 func MapExternalConnectivityStatusToStatus(err error) ExternalConnectivityStatus {
+	if err != nil {
+		slog.Error("External connection error", slog.Any("error", err))
+	}
+
+	return ClassifyExternalConnectivity(err)
+}
+
+// ClassifyExternalConnectivity returns the connectivity status without logging.
+func ClassifyExternalConnectivity(err error) ExternalConnectivityStatus {
 	if err == nil {
 		return EXTERNALCONNECTIVITYSTATUS_OK
 	}
@@ -36,11 +45,13 @@ func MapExternalConnectivityStatusToStatus(err error) ExternalConnectivityStatus
 	var urlError *url.Error
 	var tlsError *tls.CertificateVerificationError
 
-	slog.Error("External connection error", slog.Any("error", err))
+	var login interface{ LoginRefused() bool }
 	if errors.As(err, &tlsError) {
 		return EXTERNALCONNECTIVITYSTATUS_TLS_ERROR
 	} else if errors.As(err, &dnsError) || errors.As(err, &opError) || errors.As(err, &urlError) {
 		return EXTERNALCONNECTIVITYSTATUS_CANNOT_CONNECT
+	} else if errors.As(err, &login) && login.LoginRefused() {
+		return EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR
 	} else if strings.Contains(err.Error(), "ServerFaultCode: Cannot complete login") { // vmware
 		return EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR
 	} else if strings.Contains(err.Error(), "ErrorType=access_denied") { // zitadel oidc

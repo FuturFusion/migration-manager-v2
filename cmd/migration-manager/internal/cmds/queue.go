@@ -230,13 +230,12 @@ func (c *cmdQueueCancel) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Cancel the queue entry.
-	_, _, err = c.global.doHTTPRequestV1("/queue/"+instanceUUID+"/:cancel", http.MethodPost, query, nil)
+	resp, _, err := c.global.doHTTPRequestV1("/queue/"+instanceUUID+"/:cancel", http.MethodPost, query, nil)
 	if err != nil {
 		return err
 	}
 
-	cmd.Printf("Successfully cancelled queue entry %q.\n", instanceUUID)
-	return nil
+	return printRestoreResult(cmd, resp, fmt.Sprintf("Successfully cancelled queue entry %q.\n", instanceUUID))
 }
 
 // Retry the queue entry.

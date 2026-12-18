@@ -19,24 +19,99 @@ hwaddrs="${1}"
 process_devs () {
     echo "Applying network udev rules"
     set -ex
+    conf_file="/etc/udev/rules.d/00-net-symlink.rules"
+    rules=
     _device_num=1
     for mac in ${hwaddrs} ; do
-        name="$(echo "${1}" | sed -n "${_device_num}p")"
+        name="$(printf '%s\n' "${1}" | sed -n "${_device_num}p")"
         if [ -z "${name}" ]; then
           break
         fi
 
+        mac="$(printf '%s\n' "${mac}" | tr 'ABCDEF' 'abcdef')"
         line="SUBSYSTEM==\"net\", ACTION==\"add\", ATTR{address}==\"${mac}\", NAME=\"${name}\""
-        conf_file="/etc/udev/rules.d/00-net-symlink.rules"
-
-        if test -e "${conf_file}" && grep -q "${line}" "${conf_file}" ; then
-          continue
-        fi
-
         echo "Applying: ${line}"
-        echo "${line}" >> "${conf_file}"
+        rules="${rules}${line}
+"
         _device_num=$((_device_num + 1))
     done
+
+    [ -n "${rules}" ] || return 0
+
+    # Write only into a regular file, with no symbolic link on the path: the chroot shares /dev and /proc with the
+    # worker, so a link could point out of the guest.
+    for path in /etc /etc/udev /etc/udev/rules.d "${conf_file}"; do
+        if [ -L "${path}" ]; then
+            echo "${path} is a symbolic link" >&2
+            return 1
+        fi
+    done
+
+    if [ -e "${conf_file}" ] && [ ! -f "${conf_file}" ]; then
+        echo "${conf_file} is not a regular file" >&2
+        return 1
+    fi
+
+    tmp="$(mktemp "${conf_file}.mm-new.XXXXXX")"
+    trap 'rm -f "${tmp}"' 0
+    src=/dev/null
+    if [ -e "${conf_file}" ]; then
+        src="${conf_file}"
+    fi
+
+    # Replace each earlier generated rule of a paired MAC in its place, so its order against other rules stays.
+    # The rules of the other paired MACs go at the end. A line that continues the line before is never replaced.
+    # The awk program writes the file itself and prints the number of bytes that it wrote: some awk versions do not
+    # report a failed write (a full disk), so the script compares that number with the size of the file.
+    expected="$(MM_RULES="${rules}" LC_ALL=C awk -F '"' -v out="${tmp}" '
+        function emit(s) {
+            print s > out
+            n += length(s) + 1
+        }
+        BEGIN {
+            n = split(ENVIRON["MM_RULES"], lines, "\n")
+            for (i = 1; i <= n; i++) {
+                if (lines[i] == "")
+                    continue
+                split(lines[i], f, "\"")
+                rule[f[6]] = lines[i]
+                order[++m] = f[6]
+            }
+            n = 0
+        }
+        !cont && /^SUBSYSTEM=="net", ACTION=="add", ATTR[{]address[}]=="[^"]+", NAME="[^"]+"$/ && (tolower($6) in rule) {
+            mac = tolower($6)
+            if (!(mac in done))
+                emit(rule[mac])
+            done[mac] = 1
+            next
+        }
+        # Like udev, a comment line neither ends nor starts a continued rule.
+        /^[ \t]*#/ {
+            emit($0)
+            next
+        }
+        {
+            emit($0)
+            cont = /\\\r?$/
+        }
+        END {
+            for (i = 1; i <= m; i++) {
+                if (!(order[i] in done))
+                    emit(rule[order[i]])
+                done[order[i]] = 1
+            }
+            close(out)
+            print n + 0
+        }
+    ' "${src}")"
+    if [ "${expected}" != "$(wc -c < "${tmp}" | tr -d ' ')" ]; then
+        echo "Failed to write ${tmp}" >&2
+        return 1
+    fi
+
+    # Keep the existing inode, including its ACL and SELinux label.
+    cat "${tmp}" > "${conf_file}"
 }
 
 NETPLAN_DEVS=$(netplan get ethernets | grep -v "^  " | sed -e "s/://")

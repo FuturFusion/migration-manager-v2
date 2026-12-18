@@ -145,6 +145,21 @@ func (s *Source) SetDefaults() error {
 
 		properties.SetDefaults()
 
+		// Set here, not in VMwareProperties.SetDefaults, which NSX source properties embed.
+		if properties.DiskLibrary == "" {
+			properties.DiskLibrary = api.DISKLIBRARY_OPENVDDK
+		}
+
+		// An explicit empty list would be lost when the properties are written again below, so refuse it here.
+		if properties.Transports != nil && len(properties.Transports) == 0 {
+			_, err = properties.DiskPolicy(properties.DiskLibrary)
+			return NewValidationErrf("Invalid source, %v", err)
+		}
+
+		if properties.Transports == nil {
+			properties.Transports = api.DefaultDiskTransports()
+		}
+
 		s.Properties, err = json.Marshal(properties)
 		if err != nil {
 			return NewValidationErrf("%v", err)
@@ -234,6 +249,27 @@ func (s Source) validateSourceTypeVMware() error {
 
 	if slices.Contains(properties.Datacenters, "") {
 		return NewValidationErrf("Invalid source, specified datacenter must not be empty")
+	}
+
+	policy, err := properties.DiskPolicy(properties.DiskLibrary)
+	if err != nil {
+		return NewValidationErrf("Invalid source, %v", err)
+	}
+
+	if properties.HostSessionLimit < -1 {
+		return NewValidationErrf("Invalid source, host session limit must be -1 (no limit), 0 (default of %d) or more", api.DefaultHostSessionLimit)
+	}
+
+	if properties.HostNFCMemoryLimitMiB < -1 || properties.HostNFCMemoryLimitMiB > api.MaxHostNFCMemoryLimitMiB {
+		return NewValidationErrf("Invalid source, host_nfc_memory_limit_mib must be -1 (no budget), 0 (default of %d) or between 1 and %d", api.DefaultHostNFCMemoryLimitMiB, api.MaxHostNFCMemoryLimitMiB)
+	}
+
+	// A copy of one disk with one NFC session is the smallest copy. If it does not fit the budget, no copy of the
+	// source can start.
+	budget, budgeted := properties.GetHostNFCMemoryLimitBytes()
+	smallest := policy.CopyMemoryBytes(properties.DiskLibrary, 1, 1)
+	if budgeted && smallest > budget {
+		return NewValidationErrf("Invalid source, host_nfc_memory_limit_mib must be at least %d: one disk copy with one NFC session needs %d KiB of NFC memory with this buffer profile and disk library %q", (smallest+(1<<20)-1)>>20, smallest>>10, properties.DiskLibrary)
 	}
 
 	for i, caCertificate := range properties.TrustedServerCACertificates {

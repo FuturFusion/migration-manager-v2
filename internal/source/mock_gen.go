@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/FuturFusion/migration-manager/internal/migratekit/nbdkit"
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/shared/api"
 	"github.com/google/uuid"
@@ -27,7 +28,7 @@ var _ Source = &SourceMock{}
 //			ConnectFunc: func(ctx context.Context) error {
 //				panic("mock out the Connect method")
 //			},
-//			DeleteVMSnapshotFunc: func(ctx context.Context, vmName string, snapshotName string) error {
+//			DeleteVMSnapshotFunc: func(ctx context.Context, instUUID uuid.UUID, snapshotName string) error {
 //				panic("mock out the DeleteVMSnapshot method")
 //			},
 //			DisconnectFunc: func(ctx context.Context) error {
@@ -54,19 +55,22 @@ var _ Source = &SourceMock{}
 //			GetNameFunc: func() string {
 //				panic("mock out the GetName method")
 //			},
-//			ImportDisksFunc: func(ctx context.Context, vmName string, sdkPath string, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error {
+//			GetVMHostsFunc: func(ctx context.Context, sourceSpecificIDs []string) (map[string]string, error) {
+//				panic("mock out the GetVMHosts method")
+//			},
+//			ImportDisksFunc: func(ctx context.Context, instUUID uuid.UUID, library nbdkit.DiskLibrary, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error {
 //				panic("mock out the ImportDisks method")
 //			},
 //			IsConnectedFunc: func() bool {
 //				panic("mock out the IsConnected method")
 //			},
-//			IsRunningFunc: func(ctx context.Context, vmName string) (bool, error) {
+//			IsRunningFunc: func(ctx context.Context, instUUID uuid.UUID) (bool, error) {
 //				panic("mock out the IsRunning method")
 //			},
-//			PowerOffVMFunc: func(ctx context.Context, vmName string) error {
+//			PowerOffVMFunc: func(ctx context.Context, instUUID uuid.UUID) error {
 //				panic("mock out the PowerOffVM method")
 //			},
-//			PowerOnVMFunc: func(ctx context.Context, vmName string) error {
+//			PowerOnVMFunc: func(ctx context.Context, instUUID uuid.UUID) error {
 //				panic("mock out the PowerOnVM method")
 //			},
 //			TimeoutFunc: func() time.Duration {
@@ -89,7 +93,7 @@ type SourceMock struct {
 	ConnectFunc func(ctx context.Context) error
 
 	// DeleteVMSnapshotFunc mocks the DeleteVMSnapshot method.
-	DeleteVMSnapshotFunc func(ctx context.Context, vmName string, snapshotName string) error
+	DeleteVMSnapshotFunc func(ctx context.Context, instUUID uuid.UUID, snapshotName string) error
 
 	// DisconnectFunc mocks the Disconnect method.
 	DisconnectFunc func(ctx context.Context) error
@@ -115,20 +119,23 @@ type SourceMock struct {
 	// GetNameFunc mocks the GetName method.
 	GetNameFunc func() string
 
+	// GetVMHostsFunc mocks the GetVMHosts method.
+	GetVMHostsFunc func(ctx context.Context, sourceSpecificIDs []string) (map[string]string, error)
+
 	// ImportDisksFunc mocks the ImportDisks method.
-	ImportDisksFunc func(ctx context.Context, vmName string, sdkPath string, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error
+	ImportDisksFunc func(ctx context.Context, instUUID uuid.UUID, library nbdkit.DiskLibrary, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error
 
 	// IsConnectedFunc mocks the IsConnected method.
 	IsConnectedFunc func() bool
 
 	// IsRunningFunc mocks the IsRunning method.
-	IsRunningFunc func(ctx context.Context, vmName string) (bool, error)
+	IsRunningFunc func(ctx context.Context, instUUID uuid.UUID) (bool, error)
 
 	// PowerOffVMFunc mocks the PowerOffVM method.
-	PowerOffVMFunc func(ctx context.Context, vmName string) error
+	PowerOffVMFunc func(ctx context.Context, instUUID uuid.UUID) error
 
 	// PowerOnVMFunc mocks the PowerOnVM method.
-	PowerOnVMFunc func(ctx context.Context, vmName string) error
+	PowerOnVMFunc func(ctx context.Context, instUUID uuid.UUID) error
 
 	// TimeoutFunc mocks the Timeout method.
 	TimeoutFunc func() time.Duration
@@ -150,8 +157,8 @@ type SourceMock struct {
 		DeleteVMSnapshot []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
-			// VmName is the vmName argument value.
-			VmName string
+			// InstUUID is the instUUID argument value.
+			InstUUID uuid.UUID
 			// SnapshotName is the snapshotName argument value.
 			SnapshotName string
 		}
@@ -199,14 +206,21 @@ type SourceMock struct {
 		// GetName holds details about calls to the GetName method.
 		GetName []struct {
 		}
+		// GetVMHosts holds details about calls to the GetVMHosts method.
+		GetVMHosts []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// SourceSpecificIDs is the sourceSpecificIDs argument value.
+			SourceSpecificIDs []string
+		}
 		// ImportDisks holds details about calls to the ImportDisks method.
 		ImportDisks []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
-			// VmName is the vmName argument value.
-			VmName string
-			// SdkPath is the sdkPath argument value.
-			SdkPath string
+			// InstUUID is the instUUID argument value.
+			InstUUID uuid.UUID
+			// Library is the library argument value.
+			Library nbdkit.DiskLibrary
 			// Disks is the disks argument value.
 			Disks []api.InstancePropertiesDisk
 			// StatusCallback is the statusCallback argument value.
@@ -219,22 +233,22 @@ type SourceMock struct {
 		IsRunning []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
-			// VmName is the vmName argument value.
-			VmName string
+			// InstUUID is the instUUID argument value.
+			InstUUID uuid.UUID
 		}
 		// PowerOffVM holds details about calls to the PowerOffVM method.
 		PowerOffVM []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
-			// VmName is the vmName argument value.
-			VmName string
+			// InstUUID is the instUUID argument value.
+			InstUUID uuid.UUID
 		}
 		// PowerOnVM holds details about calls to the PowerOnVM method.
 		PowerOnVM []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
-			// VmName is the vmName argument value.
-			VmName string
+			// InstUUID is the instUUID argument value.
+			InstUUID uuid.UUID
 		}
 		// Timeout holds details about calls to the Timeout method.
 		Timeout []struct {
@@ -262,6 +276,7 @@ type SourceMock struct {
 	lockGetAllVMs                     sync.RWMutex
 	lockGetBackgroundImport           sync.RWMutex
 	lockGetName                       sync.RWMutex
+	lockGetVMHosts                    sync.RWMutex
 	lockImportDisks                   sync.RWMutex
 	lockIsConnected                   sync.RWMutex
 	lockIsRunning                     sync.RWMutex
@@ -305,23 +320,23 @@ func (mock *SourceMock) ConnectCalls() []struct {
 }
 
 // DeleteVMSnapshot calls DeleteVMSnapshotFunc.
-func (mock *SourceMock) DeleteVMSnapshot(ctx context.Context, vmName string, snapshotName string) error {
+func (mock *SourceMock) DeleteVMSnapshot(ctx context.Context, instUUID uuid.UUID, snapshotName string) error {
 	if mock.DeleteVMSnapshotFunc == nil {
 		panic("SourceMock.DeleteVMSnapshotFunc: method is nil but Source.DeleteVMSnapshot was just called")
 	}
 	callInfo := struct {
 		Ctx          context.Context
-		VmName       string
+		InstUUID     uuid.UUID
 		SnapshotName string
 	}{
 		Ctx:          ctx,
-		VmName:       vmName,
+		InstUUID:     instUUID,
 		SnapshotName: snapshotName,
 	}
 	mock.lockDeleteVMSnapshot.Lock()
 	mock.calls.DeleteVMSnapshot = append(mock.calls.DeleteVMSnapshot, callInfo)
 	mock.lockDeleteVMSnapshot.Unlock()
-	return mock.DeleteVMSnapshotFunc(ctx, vmName, snapshotName)
+	return mock.DeleteVMSnapshotFunc(ctx, instUUID, snapshotName)
 }
 
 // DeleteVMSnapshotCalls gets all the calls that were made to DeleteVMSnapshot.
@@ -330,12 +345,12 @@ func (mock *SourceMock) DeleteVMSnapshot(ctx context.Context, vmName string, sna
 //	len(mockedSource.DeleteVMSnapshotCalls())
 func (mock *SourceMock) DeleteVMSnapshotCalls() []struct {
 	Ctx          context.Context
-	VmName       string
+	InstUUID     uuid.UUID
 	SnapshotName string
 } {
 	var calls []struct {
 		Ctx          context.Context
-		VmName       string
+		InstUUID     uuid.UUID
 		SnapshotName string
 	}
 	mock.lockDeleteVMSnapshot.RLock()
@@ -606,28 +621,64 @@ func (mock *SourceMock) GetNameCalls() []struct {
 	return calls
 }
 
+// GetVMHosts calls GetVMHostsFunc.
+func (mock *SourceMock) GetVMHosts(ctx context.Context, sourceSpecificIDs []string) (map[string]string, error) {
+	if mock.GetVMHostsFunc == nil {
+		panic("SourceMock.GetVMHostsFunc: method is nil but Source.GetVMHosts was just called")
+	}
+	callInfo := struct {
+		Ctx               context.Context
+		SourceSpecificIDs []string
+	}{
+		Ctx:               ctx,
+		SourceSpecificIDs: sourceSpecificIDs,
+	}
+	mock.lockGetVMHosts.Lock()
+	mock.calls.GetVMHosts = append(mock.calls.GetVMHosts, callInfo)
+	mock.lockGetVMHosts.Unlock()
+	return mock.GetVMHostsFunc(ctx, sourceSpecificIDs)
+}
+
+// GetVMHostsCalls gets all the calls that were made to GetVMHosts.
+// Check the length with:
+//
+//	len(mockedSource.GetVMHostsCalls())
+func (mock *SourceMock) GetVMHostsCalls() []struct {
+	Ctx               context.Context
+	SourceSpecificIDs []string
+} {
+	var calls []struct {
+		Ctx               context.Context
+		SourceSpecificIDs []string
+	}
+	mock.lockGetVMHosts.RLock()
+	calls = mock.calls.GetVMHosts
+	mock.lockGetVMHosts.RUnlock()
+	return calls
+}
+
 // ImportDisks calls ImportDisksFunc.
-func (mock *SourceMock) ImportDisks(ctx context.Context, vmName string, sdkPath string, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error {
+func (mock *SourceMock) ImportDisks(ctx context.Context, instUUID uuid.UUID, library nbdkit.DiskLibrary, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error {
 	if mock.ImportDisksFunc == nil {
 		panic("SourceMock.ImportDisksFunc: method is nil but Source.ImportDisks was just called")
 	}
 	callInfo := struct {
 		Ctx            context.Context
-		VmName         string
-		SdkPath        string
+		InstUUID       uuid.UUID
+		Library        nbdkit.DiskLibrary
 		Disks          []api.InstancePropertiesDisk
 		StatusCallback func(string, bool)
 	}{
 		Ctx:            ctx,
-		VmName:         vmName,
-		SdkPath:        sdkPath,
+		InstUUID:       instUUID,
+		Library:        library,
 		Disks:          disks,
 		StatusCallback: statusCallback,
 	}
 	mock.lockImportDisks.Lock()
 	mock.calls.ImportDisks = append(mock.calls.ImportDisks, callInfo)
 	mock.lockImportDisks.Unlock()
-	return mock.ImportDisksFunc(ctx, vmName, sdkPath, disks, statusCallback)
+	return mock.ImportDisksFunc(ctx, instUUID, library, disks, statusCallback)
 }
 
 // ImportDisksCalls gets all the calls that were made to ImportDisks.
@@ -636,15 +687,15 @@ func (mock *SourceMock) ImportDisks(ctx context.Context, vmName string, sdkPath 
 //	len(mockedSource.ImportDisksCalls())
 func (mock *SourceMock) ImportDisksCalls() []struct {
 	Ctx            context.Context
-	VmName         string
-	SdkPath        string
+	InstUUID       uuid.UUID
+	Library        nbdkit.DiskLibrary
 	Disks          []api.InstancePropertiesDisk
 	StatusCallback func(string, bool)
 } {
 	var calls []struct {
 		Ctx            context.Context
-		VmName         string
-		SdkPath        string
+		InstUUID       uuid.UUID
+		Library        nbdkit.DiskLibrary
 		Disks          []api.InstancePropertiesDisk
 		StatusCallback func(string, bool)
 	}
@@ -682,21 +733,21 @@ func (mock *SourceMock) IsConnectedCalls() []struct {
 }
 
 // IsRunning calls IsRunningFunc.
-func (mock *SourceMock) IsRunning(ctx context.Context, vmName string) (bool, error) {
+func (mock *SourceMock) IsRunning(ctx context.Context, instUUID uuid.UUID) (bool, error) {
 	if mock.IsRunningFunc == nil {
 		panic("SourceMock.IsRunningFunc: method is nil but Source.IsRunning was just called")
 	}
 	callInfo := struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}{
-		Ctx:    ctx,
-		VmName: vmName,
+		Ctx:      ctx,
+		InstUUID: instUUID,
 	}
 	mock.lockIsRunning.Lock()
 	mock.calls.IsRunning = append(mock.calls.IsRunning, callInfo)
 	mock.lockIsRunning.Unlock()
-	return mock.IsRunningFunc(ctx, vmName)
+	return mock.IsRunningFunc(ctx, instUUID)
 }
 
 // IsRunningCalls gets all the calls that were made to IsRunning.
@@ -704,12 +755,12 @@ func (mock *SourceMock) IsRunning(ctx context.Context, vmName string) (bool, err
 //
 //	len(mockedSource.IsRunningCalls())
 func (mock *SourceMock) IsRunningCalls() []struct {
-	Ctx    context.Context
-	VmName string
+	Ctx      context.Context
+	InstUUID uuid.UUID
 } {
 	var calls []struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}
 	mock.lockIsRunning.RLock()
 	calls = mock.calls.IsRunning
@@ -718,21 +769,21 @@ func (mock *SourceMock) IsRunningCalls() []struct {
 }
 
 // PowerOffVM calls PowerOffVMFunc.
-func (mock *SourceMock) PowerOffVM(ctx context.Context, vmName string) error {
+func (mock *SourceMock) PowerOffVM(ctx context.Context, instUUID uuid.UUID) error {
 	if mock.PowerOffVMFunc == nil {
 		panic("SourceMock.PowerOffVMFunc: method is nil but Source.PowerOffVM was just called")
 	}
 	callInfo := struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}{
-		Ctx:    ctx,
-		VmName: vmName,
+		Ctx:      ctx,
+		InstUUID: instUUID,
 	}
 	mock.lockPowerOffVM.Lock()
 	mock.calls.PowerOffVM = append(mock.calls.PowerOffVM, callInfo)
 	mock.lockPowerOffVM.Unlock()
-	return mock.PowerOffVMFunc(ctx, vmName)
+	return mock.PowerOffVMFunc(ctx, instUUID)
 }
 
 // PowerOffVMCalls gets all the calls that were made to PowerOffVM.
@@ -740,12 +791,12 @@ func (mock *SourceMock) PowerOffVM(ctx context.Context, vmName string) error {
 //
 //	len(mockedSource.PowerOffVMCalls())
 func (mock *SourceMock) PowerOffVMCalls() []struct {
-	Ctx    context.Context
-	VmName string
+	Ctx      context.Context
+	InstUUID uuid.UUID
 } {
 	var calls []struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}
 	mock.lockPowerOffVM.RLock()
 	calls = mock.calls.PowerOffVM
@@ -754,21 +805,21 @@ func (mock *SourceMock) PowerOffVMCalls() []struct {
 }
 
 // PowerOnVM calls PowerOnVMFunc.
-func (mock *SourceMock) PowerOnVM(ctx context.Context, vmName string) error {
+func (mock *SourceMock) PowerOnVM(ctx context.Context, instUUID uuid.UUID) error {
 	if mock.PowerOnVMFunc == nil {
 		panic("SourceMock.PowerOnVMFunc: method is nil but Source.PowerOnVM was just called")
 	}
 	callInfo := struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}{
-		Ctx:    ctx,
-		VmName: vmName,
+		Ctx:      ctx,
+		InstUUID: instUUID,
 	}
 	mock.lockPowerOnVM.Lock()
 	mock.calls.PowerOnVM = append(mock.calls.PowerOnVM, callInfo)
 	mock.lockPowerOnVM.Unlock()
-	return mock.PowerOnVMFunc(ctx, vmName)
+	return mock.PowerOnVMFunc(ctx, instUUID)
 }
 
 // PowerOnVMCalls gets all the calls that were made to PowerOnVM.
@@ -776,12 +827,12 @@ func (mock *SourceMock) PowerOnVM(ctx context.Context, vmName string) error {
 //
 //	len(mockedSource.PowerOnVMCalls())
 func (mock *SourceMock) PowerOnVMCalls() []struct {
-	Ctx    context.Context
-	VmName string
+	Ctx      context.Context
+	InstUUID uuid.UUID
 } {
 	var calls []struct {
-		Ctx    context.Context
-		VmName string
+		Ctx      context.Context
+		InstUUID uuid.UUID
 	}
 	mock.lockPowerOnVM.RLock()
 	calls = mock.calls.PowerOnVM

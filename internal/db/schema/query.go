@@ -115,6 +115,7 @@ func selectTablesSQL(ctx context.Context, tx *sql.Tx) ([]string, error) {
 SELECT sql FROM sqlite_master WHERE
   type IN ('table', 'index', 'view', 'trigger') AND
   name != 'schema' AND
+  name != 'mmv2_schema_history' AND
   name NOT LIKE 'sqlite_%'
 ORDER BY name
 `

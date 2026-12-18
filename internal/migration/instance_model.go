@@ -18,6 +18,7 @@ import (
 	"github.com/lxc/incus/v7/shared/osinfo"
 	"github.com/lxc/incus/v7/shared/validate"
 
+	"github.com/FuturFusion/migration-manager/internal"
 	"github.com/FuturFusion/migration-manager/internal/util"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
@@ -179,7 +180,33 @@ func (i Instance) DisabledReason(overrides api.InstanceRestrictionOverride) erro
 		}
 	}
 
+	// A snapshot that existed when change tracking was enabled can make background copies miss changed data. The flag, not
+	// SupportsBackgroundImport, decides: a VM whose disks are verified after this check still goes warm.
+	if i.Properties.BackgroundImport && !overrides.AllowExistingSnapshots {
+		names := foreignSnapshotNames(i.Properties.Snapshots)
+		if len(names) > 0 {
+			return NewDisabledErrf(DISABLEDREASON_EXISTING_SNAPSHOTS, "Warm migration is blocked: the VM has snapshots (%s, including any snapshots beneath them). If a snapshot existed when change tracking (CBT) was enabled, background copies can miss changed data. Remove the snapshots and reset change tracking on the source VM; before the VM is queued, the Enable background import action does both (it powers the VM off during the action). The block clears after the next inventory sync. Or set the batch override allow_existing_snapshots after you confirm, for every VM of the batch with snapshots, that every snapshot was taken after CBT was last enabled.", strings.Join(names, ", "))
+		}
+	}
+
 	return nil
+}
+
+// foreignSnapshotNames returns the names of the snapshots that MMv2 did not create, sorted and then quoted.
+func foreignSnapshotNames(snapshots []api.InstancePropertiesSnapshot) []string {
+	names := []string{}
+	for _, s := range snapshots {
+		if s.Name != internal.IncusSnapshotName {
+			names = append(names, s.Name)
+		}
+	}
+
+	slices.Sort(names)
+	for i, name := range names {
+		names[i] = strconv.Quote(name)
+	}
+
+	return names
 }
 
 const (
@@ -473,25 +500,37 @@ func (i Instance) ApplyUpdates(srcInst Instance) (Instance, bool) {
 	}
 
 	if !slices.Equal(inst.Properties.NICs, srcInst.Properties.NICs) {
-		oldNics := map[string]api.InstancePropertiesNIC{}
-		for _, nic := range inst.Properties.NICs {
-			oldNics[nic.SourceSpecificID] = nic
+		// The NIC UUID identifies the network, so it is kept per network. Addresses belong to one NIC on one network.
+		addressKey := func(nic api.InstancePropertiesNIC) [2]string {
+			return [2]string{nic.HardwareAddress, nic.SourceSpecificID}
 		}
 
-		// Preserve IPs from the previous sync in case the VM has turned off.
+		oldNics := map[string]api.InstancePropertiesNIC{}
+		oldAddresses := map[[2]string]api.InstancePropertiesNIC{}
+		for _, nic := range inst.Properties.NICs {
+			oldNics[nic.SourceSpecificID] = nic
+			if nic.HardwareAddress != "" {
+				oldAddresses[addressKey(nic)] = nic
+			}
+		}
+
+		// Preserve each NIC's addresses on the same network from the previous sync in case the VM has turned off.
 		newNics := make([]api.InstancePropertiesNIC, len(srcInst.Properties.NICs))
 		for i, nic := range srcInst.Properties.NICs {
 			oldNIC, ok := oldNics[nic.SourceSpecificID]
 			if ok {
-				if nic.IPv4Address == "" && oldNIC.IPv4Address != "" {
-					nic.IPv4Address = oldNIC.IPv4Address
-				}
-
-				if nic.IPv6Address == "" && oldNIC.IPv6Address != "" {
-					nic.IPv6Address = oldNIC.IPv6Address
-				}
-
 				nic.UUID = oldNIC.UUID
+			}
+
+			oldAddress, ok := oldAddresses[addressKey(nic)]
+			if ok {
+				if nic.IPv4Address == "" && oldAddress.IPv4Address != "" {
+					nic.IPv4Address = oldAddress.IPv4Address
+				}
+
+				if nic.IPv6Address == "" && oldAddress.IPv6Address != "" {
+					nic.IPv6Address = oldAddress.IPv6Address
+				}
 			}
 
 			newNics[i] = nic
@@ -597,18 +636,29 @@ func (i Instance) MatchesCriteria(expression string, locationAlias bool) (bool, 
 
 	output, err := expr.Run(includeExpr, filterable)
 	if err != nil {
-		return false, fmt.Errorf("Failed to run include expression %q with instance %v: %v", expression, filterable, err)
+		return false, includeExpressionEvaluationError{
+			error: fmt.Errorf("Failed to run include expression %q with instance %v: %v", expression, filterable, err),
+		}
 	}
 
 	result, ok := output.(bool)
 	if !ok {
-		return false, fmt.Errorf("Include expression %q does not evaluate to boolean result: %v", expression, output)
+		return false, includeExpressionEvaluationError{
+			error:      fmt.Errorf("Include expression %q does not evaluate to boolean result: %v", expression, output),
+			nonBoolean: true,
+		}
 	}
 
 	return result, nil
 }
 
 func (i Instance) CompileIncludeExpression(expression string, locationAlias bool) (*api.InstanceFilterable, *vm.Program, error) {
+	return i.compileIncludeExpression(expression, locationAlias)
+}
+
+// compileIncludeExpression compiles an include expression with the options of CompileIncludeExpression, plus the
+// extra options after them. The location alias check does not see the extra options.
+func (i Instance) compileIncludeExpression(expression string, locationAlias bool, extra ...expr.Option) (*api.InstanceFilterable, *vm.Program, error) {
 	filterable := i.ToAPI().ToFilterable()
 	matchTag := func(exact bool, params ...any) (any, error) {
 		if len(params) != 2 {
@@ -679,6 +729,7 @@ func (i Instance) CompileIncludeExpression(expression string, locationAlias bool
 		expression = matchLocationAlias(expression, options...)
 	}
 
+	options = append(options, extra...)
 	program, err := expr.Compile(expression, options...)
 	if err != nil {
 		return nil, nil, err

@@ -8,6 +8,7 @@ export interface IncusProperties {
   connectivity_status?: ExternalConnectivityStatus;
   import_limit: number;
   create_limit: number;
+  worker_lookahead?: number;
   connection_timeout: string;
 }
 
@@ -27,5 +28,6 @@ export interface TargetFormValues {
   trustedServerCertificateFingerprint: string;
   importLimit: number;
   createLimit: number;
+  workerLookahead: number;
   connectionTimeout: string;
 }

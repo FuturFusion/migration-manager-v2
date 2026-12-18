@@ -2,6 +2,8 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/migration/repo"
@@ -46,6 +48,37 @@ func (s source) GetAllNames(ctx context.Context, sourceTypes ...api.SourceType) 
 
 func (s source) GetByName(ctx context.Context, name string) (*migration.Source, error) {
 	return entities.GetSource(ctx, transaction.GetDBTX(ctx, s.db), name)
+}
+
+func (s source) MarkLoginRefused(ctx context.Context, name string, original migration.RefusedLoginProperties) (bool, error) {
+	var props map[string]json.RawMessage
+	err := json.Unmarshal(original, &props)
+	if err != nil {
+		return false, err
+	}
+
+	if props == nil {
+		return false, errors.New("Missing VMware source properties")
+	}
+
+	props["connectivity_status"], err = json.Marshal(api.EXTERNALCONNECTIVITYSTATUS_AUTH_ERROR)
+	if err != nil {
+		return false, err
+	}
+
+	updated, err := json.Marshal(props)
+	if err != nil {
+		return false, err
+	}
+
+	const query = "UPDATE sources SET properties = ? WHERE name = ? AND source_type = ? AND CAST(properties AS BLOB) = ?"
+	result, err := transaction.GetDBTX(ctx, s.db).ExecContext(ctx, query, updated, name, api.SOURCETYPE_VMWARE, original)
+	if err != nil {
+		return false, err
+	}
+
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 func (s source) Update(ctx context.Context, name string, in migration.Source) error {

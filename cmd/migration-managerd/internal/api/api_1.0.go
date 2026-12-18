@@ -67,6 +67,7 @@ var apiInternal = []APIEndpoint{
 	workerLogsCmd,
 	workerUpdateCmd,
 	workerCommandCmd,
+	workerLoginCmd,
 	sqlCmd,
 }
 

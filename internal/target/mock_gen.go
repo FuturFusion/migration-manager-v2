@@ -29,7 +29,10 @@ var _ Target = &TargetMock{}
 //			CheckIncusAgentFunc: func(ctx context.Context, instanceName string) error {
 //				panic("mock out the CheckIncusAgent method")
 //			},
-//			CleanupVMFunc: func(ctx context.Context, name string, requireWorkerVolume bool) error {
+//			CleanupCreationVolumesFunc: func(ctx context.Context, instDef migration.Instance, placement api.Placement, owner Owner, location string) error {
+//				panic("mock out the CleanupCreationVolumes method")
+//			},
+//			CleanupVMFunc: func(ctx context.Context, name string, owner Owner, requireWorkerVolume bool) error {
 //				panic("mock out the CleanupVM method")
 //			},
 //			ConnectFunc: func(ctx context.Context) error {
@@ -47,6 +50,9 @@ var _ Target = &TargetMock{}
 //			CreateVMDefinitionFunc: func(instanceDef migration.Instance, usedNetworks migration.Networks, q migration.QueueEntry, fingerprint string, endpoint string, targetNetwork api.MigrationNetworkPlacement) (incusAPI.InstancesPost, error) {
 //				panic("mock out the CreateVMDefinition method")
 //			},
+//			DeleteOwnedVolumeFunc: func(ctx context.Context, owner Owner, vol OwnedVolume) error {
+//				panic("mock out the DeleteOwnedVolume method")
+//			},
 //			DeleteVMFunc: func(ctx context.Context, name string) error {
 //				panic("mock out the DeleteVM method")
 //			},
@@ -58,6 +64,12 @@ var _ Target = &TargetMock{}
 //			},
 //			ExecFunc: func(ctx context.Context, instanceName string, cmd []string) error {
 //				panic("mock out the Exec method")
+//			},
+//			ExecCheckedFunc: func(ctx context.Context, instanceName string, cmd []string) error {
+//				panic("mock out the ExecChecked method")
+//			},
+//			FindOwnedVolumesFunc: func(ctx context.Context, owner Owner) ([]OwnedVolume, error) {
+//				panic("mock out the FindOwnedVolumes method")
 //			},
 //			GetDetailsFunc: func(ctx context.Context) (*IncusDetails, error) {
 //				panic("mock out the GetDetails method")
@@ -113,6 +125,9 @@ var _ Target = &TargetMock{}
 //			WithAdditionalRootCertificateFunc: func(rootCert *x509.Certificate)  {
 //				panic("mock out the WithAdditionalRootCertificate method")
 //			},
+//			WorkerVolumeCompleteFunc: func(ctx context.Context, poolName string, volumeName string) (bool, error) {
+//				panic("mock out the WorkerVolumeComplete method")
+//			},
 //		}
 //
 //		// use mockedTarget in code that requires Target
@@ -123,8 +138,11 @@ type TargetMock struct {
 	// CheckIncusAgentFunc mocks the CheckIncusAgent method.
 	CheckIncusAgentFunc func(ctx context.Context, instanceName string) error
 
+	// CleanupCreationVolumesFunc mocks the CleanupCreationVolumes method.
+	CleanupCreationVolumesFunc func(ctx context.Context, instDef migration.Instance, placement api.Placement, owner Owner, location string) error
+
 	// CleanupVMFunc mocks the CleanupVM method.
-	CleanupVMFunc func(ctx context.Context, name string, requireWorkerVolume bool) error
+	CleanupVMFunc func(ctx context.Context, name string, owner Owner, requireWorkerVolume bool) error
 
 	// ConnectFunc mocks the Connect method.
 	ConnectFunc func(ctx context.Context) error
@@ -141,6 +159,9 @@ type TargetMock struct {
 	// CreateVMDefinitionFunc mocks the CreateVMDefinition method.
 	CreateVMDefinitionFunc func(instanceDef migration.Instance, usedNetworks migration.Networks, q migration.QueueEntry, fingerprint string, endpoint string, targetNetwork api.MigrationNetworkPlacement) (incusAPI.InstancesPost, error)
 
+	// DeleteOwnedVolumeFunc mocks the DeleteOwnedVolume method.
+	DeleteOwnedVolumeFunc func(ctx context.Context, owner Owner, vol OwnedVolume) error
+
 	// DeleteVMFunc mocks the DeleteVM method.
 	DeleteVMFunc func(ctx context.Context, name string) error
 
@@ -152,6 +173,12 @@ type TargetMock struct {
 
 	// ExecFunc mocks the Exec method.
 	ExecFunc func(ctx context.Context, instanceName string, cmd []string) error
+
+	// ExecCheckedFunc mocks the ExecChecked method.
+	ExecCheckedFunc func(ctx context.Context, instanceName string, cmd []string) error
+
+	// FindOwnedVolumesFunc mocks the FindOwnedVolumes method.
+	FindOwnedVolumesFunc func(ctx context.Context, owner Owner) ([]OwnedVolume, error)
 
 	// GetDetailsFunc mocks the GetDetails method.
 	GetDetailsFunc func(ctx context.Context) (*IncusDetails, error)
@@ -207,6 +234,9 @@ type TargetMock struct {
 	// WithAdditionalRootCertificateFunc mocks the WithAdditionalRootCertificate method.
 	WithAdditionalRootCertificateFunc func(rootCert *x509.Certificate)
 
+	// WorkerVolumeCompleteFunc mocks the WorkerVolumeComplete method.
+	WorkerVolumeCompleteFunc func(ctx context.Context, poolName string, volumeName string) (bool, error)
+
 	// calls tracks calls to the methods.
 	calls struct {
 		// CheckIncusAgent holds details about calls to the CheckIncusAgent method.
@@ -216,12 +246,27 @@ type TargetMock struct {
 			// InstanceName is the instanceName argument value.
 			InstanceName string
 		}
+		// CleanupCreationVolumes holds details about calls to the CleanupCreationVolumes method.
+		CleanupCreationVolumes []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// InstDef is the instDef argument value.
+			InstDef migration.Instance
+			// Placement is the placement argument value.
+			Placement api.Placement
+			// Owner is the owner argument value.
+			Owner Owner
+			// Location is the location argument value.
+			Location string
+		}
 		// CleanupVM holds details about calls to the CleanupVM method.
 		CleanupVM []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 			// Name is the name argument value.
 			Name string
+			// Owner is the owner argument value.
+			Owner Owner
 			// RequireWorkerVolume is the requireWorkerVolume argument value.
 			RequireWorkerVolume bool
 		}
@@ -278,6 +323,15 @@ type TargetMock struct {
 			// TargetNetwork is the targetNetwork argument value.
 			TargetNetwork api.MigrationNetworkPlacement
 		}
+		// DeleteOwnedVolume holds details about calls to the DeleteOwnedVolume method.
+		DeleteOwnedVolume []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Owner is the owner argument value.
+			Owner Owner
+			// Vol is the vol argument value.
+			Vol OwnedVolume
+		}
 		// DeleteVM holds details about calls to the DeleteVM method.
 		DeleteVM []struct {
 			// Ctx is the ctx argument value.
@@ -301,6 +355,22 @@ type TargetMock struct {
 			InstanceName string
 			// Cmd is the cmd argument value.
 			Cmd []string
+		}
+		// ExecChecked holds details about calls to the ExecChecked method.
+		ExecChecked []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// InstanceName is the instanceName argument value.
+			InstanceName string
+			// Cmd is the cmd argument value.
+			Cmd []string
+		}
+		// FindOwnedVolumes holds details about calls to the FindOwnedVolumes method.
+		FindOwnedVolumes []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Owner is the owner argument value.
+			Owner Owner
 		}
 		// GetDetails holds details about calls to the GetDetails method.
 		GetDetails []struct {
@@ -406,18 +476,31 @@ type TargetMock struct {
 			// RootCert is the rootCert argument value.
 			RootCert *x509.Certificate
 		}
+		// WorkerVolumeComplete holds details about calls to the WorkerVolumeComplete method.
+		WorkerVolumeComplete []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// PoolName is the poolName argument value.
+			PoolName string
+			// VolumeName is the volumeName argument value.
+			VolumeName string
+		}
 	}
 	lockCheckIncusAgent                   sync.RWMutex
+	lockCleanupCreationVolumes            sync.RWMutex
 	lockCleanupVM                         sync.RWMutex
 	lockConnect                           sync.RWMutex
 	lockCreateNewVM                       sync.RWMutex
 	lockCreateStoragePoolVolumeFromBackup sync.RWMutex
 	lockCreateStoragePoolVolumeFromISO    sync.RWMutex
 	lockCreateVMDefinition                sync.RWMutex
+	lockDeleteOwnedVolume                 sync.RWMutex
 	lockDeleteVM                          sync.RWMutex
 	lockDisconnect                        sync.RWMutex
 	lockDoBasicConnectivityCheck          sync.RWMutex
 	lockExec                              sync.RWMutex
+	lockExecChecked                       sync.RWMutex
+	lockFindOwnedVolumes                  sync.RWMutex
 	lockGetDetails                        sync.RWMutex
 	lockGetInstance                       sync.RWMutex
 	lockGetInstanceNames                  sync.RWMutex
@@ -436,6 +519,7 @@ type TargetMock struct {
 	lockTimeout                           sync.RWMutex
 	lockUpdateInstance                    sync.RWMutex
 	lockWithAdditionalRootCertificate     sync.RWMutex
+	lockWorkerVolumeComplete              sync.RWMutex
 }
 
 // CheckIncusAgent calls CheckIncusAgentFunc.
@@ -474,24 +558,74 @@ func (mock *TargetMock) CheckIncusAgentCalls() []struct {
 	return calls
 }
 
+// CleanupCreationVolumes calls CleanupCreationVolumesFunc.
+func (mock *TargetMock) CleanupCreationVolumes(ctx context.Context, instDef migration.Instance, placement api.Placement, owner Owner, location string) error {
+	if mock.CleanupCreationVolumesFunc == nil {
+		panic("TargetMock.CleanupCreationVolumesFunc: method is nil but Target.CleanupCreationVolumes was just called")
+	}
+	callInfo := struct {
+		Ctx       context.Context
+		InstDef   migration.Instance
+		Placement api.Placement
+		Owner     Owner
+		Location  string
+	}{
+		Ctx:       ctx,
+		InstDef:   instDef,
+		Placement: placement,
+		Owner:     owner,
+		Location:  location,
+	}
+	mock.lockCleanupCreationVolumes.Lock()
+	mock.calls.CleanupCreationVolumes = append(mock.calls.CleanupCreationVolumes, callInfo)
+	mock.lockCleanupCreationVolumes.Unlock()
+	return mock.CleanupCreationVolumesFunc(ctx, instDef, placement, owner, location)
+}
+
+// CleanupCreationVolumesCalls gets all the calls that were made to CleanupCreationVolumes.
+// Check the length with:
+//
+//	len(mockedTarget.CleanupCreationVolumesCalls())
+func (mock *TargetMock) CleanupCreationVolumesCalls() []struct {
+	Ctx       context.Context
+	InstDef   migration.Instance
+	Placement api.Placement
+	Owner     Owner
+	Location  string
+} {
+	var calls []struct {
+		Ctx       context.Context
+		InstDef   migration.Instance
+		Placement api.Placement
+		Owner     Owner
+		Location  string
+	}
+	mock.lockCleanupCreationVolumes.RLock()
+	calls = mock.calls.CleanupCreationVolumes
+	mock.lockCleanupCreationVolumes.RUnlock()
+	return calls
+}
+
 // CleanupVM calls CleanupVMFunc.
-func (mock *TargetMock) CleanupVM(ctx context.Context, name string, requireWorkerVolume bool) error {
+func (mock *TargetMock) CleanupVM(ctx context.Context, name string, owner Owner, requireWorkerVolume bool) error {
 	if mock.CleanupVMFunc == nil {
 		panic("TargetMock.CleanupVMFunc: method is nil but Target.CleanupVM was just called")
 	}
 	callInfo := struct {
 		Ctx                 context.Context
 		Name                string
+		Owner               Owner
 		RequireWorkerVolume bool
 	}{
 		Ctx:                 ctx,
 		Name:                name,
+		Owner:               owner,
 		RequireWorkerVolume: requireWorkerVolume,
 	}
 	mock.lockCleanupVM.Lock()
 	mock.calls.CleanupVM = append(mock.calls.CleanupVM, callInfo)
 	mock.lockCleanupVM.Unlock()
-	return mock.CleanupVMFunc(ctx, name, requireWorkerVolume)
+	return mock.CleanupVMFunc(ctx, name, owner, requireWorkerVolume)
 }
 
 // CleanupVMCalls gets all the calls that were made to CleanupVM.
@@ -501,11 +635,13 @@ func (mock *TargetMock) CleanupVM(ctx context.Context, name string, requireWorke
 func (mock *TargetMock) CleanupVMCalls() []struct {
 	Ctx                 context.Context
 	Name                string
+	Owner               Owner
 	RequireWorkerVolume bool
 } {
 	var calls []struct {
 		Ctx                 context.Context
 		Name                string
+		Owner               Owner
 		RequireWorkerVolume bool
 	}
 	mock.lockCleanupVM.RLock()
@@ -730,6 +866,46 @@ func (mock *TargetMock) CreateVMDefinitionCalls() []struct {
 	return calls
 }
 
+// DeleteOwnedVolume calls DeleteOwnedVolumeFunc.
+func (mock *TargetMock) DeleteOwnedVolume(ctx context.Context, owner Owner, vol OwnedVolume) error {
+	if mock.DeleteOwnedVolumeFunc == nil {
+		panic("TargetMock.DeleteOwnedVolumeFunc: method is nil but Target.DeleteOwnedVolume was just called")
+	}
+	callInfo := struct {
+		Ctx   context.Context
+		Owner Owner
+		Vol   OwnedVolume
+	}{
+		Ctx:   ctx,
+		Owner: owner,
+		Vol:   vol,
+	}
+	mock.lockDeleteOwnedVolume.Lock()
+	mock.calls.DeleteOwnedVolume = append(mock.calls.DeleteOwnedVolume, callInfo)
+	mock.lockDeleteOwnedVolume.Unlock()
+	return mock.DeleteOwnedVolumeFunc(ctx, owner, vol)
+}
+
+// DeleteOwnedVolumeCalls gets all the calls that were made to DeleteOwnedVolume.
+// Check the length with:
+//
+//	len(mockedTarget.DeleteOwnedVolumeCalls())
+func (mock *TargetMock) DeleteOwnedVolumeCalls() []struct {
+	Ctx   context.Context
+	Owner Owner
+	Vol   OwnedVolume
+} {
+	var calls []struct {
+		Ctx   context.Context
+		Owner Owner
+		Vol   OwnedVolume
+	}
+	mock.lockDeleteOwnedVolume.RLock()
+	calls = mock.calls.DeleteOwnedVolume
+	mock.lockDeleteOwnedVolume.RUnlock()
+	return calls
+}
+
 // DeleteVM calls DeleteVMFunc.
 func (mock *TargetMock) DeleteVM(ctx context.Context, name string) error {
 	if mock.DeleteVMFunc == nil {
@@ -862,6 +1038,82 @@ func (mock *TargetMock) ExecCalls() []struct {
 	mock.lockExec.RLock()
 	calls = mock.calls.Exec
 	mock.lockExec.RUnlock()
+	return calls
+}
+
+// ExecChecked calls ExecCheckedFunc.
+func (mock *TargetMock) ExecChecked(ctx context.Context, instanceName string, cmd []string) error {
+	if mock.ExecCheckedFunc == nil {
+		panic("TargetMock.ExecCheckedFunc: method is nil but Target.ExecChecked was just called")
+	}
+	callInfo := struct {
+		Ctx          context.Context
+		InstanceName string
+		Cmd          []string
+	}{
+		Ctx:          ctx,
+		InstanceName: instanceName,
+		Cmd:          cmd,
+	}
+	mock.lockExecChecked.Lock()
+	mock.calls.ExecChecked = append(mock.calls.ExecChecked, callInfo)
+	mock.lockExecChecked.Unlock()
+	return mock.ExecCheckedFunc(ctx, instanceName, cmd)
+}
+
+// ExecCheckedCalls gets all the calls that were made to ExecChecked.
+// Check the length with:
+//
+//	len(mockedTarget.ExecCheckedCalls())
+func (mock *TargetMock) ExecCheckedCalls() []struct {
+	Ctx          context.Context
+	InstanceName string
+	Cmd          []string
+} {
+	var calls []struct {
+		Ctx          context.Context
+		InstanceName string
+		Cmd          []string
+	}
+	mock.lockExecChecked.RLock()
+	calls = mock.calls.ExecChecked
+	mock.lockExecChecked.RUnlock()
+	return calls
+}
+
+// FindOwnedVolumes calls FindOwnedVolumesFunc.
+func (mock *TargetMock) FindOwnedVolumes(ctx context.Context, owner Owner) ([]OwnedVolume, error) {
+	if mock.FindOwnedVolumesFunc == nil {
+		panic("TargetMock.FindOwnedVolumesFunc: method is nil but Target.FindOwnedVolumes was just called")
+	}
+	callInfo := struct {
+		Ctx   context.Context
+		Owner Owner
+	}{
+		Ctx:   ctx,
+		Owner: owner,
+	}
+	mock.lockFindOwnedVolumes.Lock()
+	mock.calls.FindOwnedVolumes = append(mock.calls.FindOwnedVolumes, callInfo)
+	mock.lockFindOwnedVolumes.Unlock()
+	return mock.FindOwnedVolumesFunc(ctx, owner)
+}
+
+// FindOwnedVolumesCalls gets all the calls that were made to FindOwnedVolumes.
+// Check the length with:
+//
+//	len(mockedTarget.FindOwnedVolumesCalls())
+func (mock *TargetMock) FindOwnedVolumesCalls() []struct {
+	Ctx   context.Context
+	Owner Owner
+} {
+	var calls []struct {
+		Ctx   context.Context
+		Owner Owner
+	}
+	mock.lockFindOwnedVolumes.RLock()
+	calls = mock.calls.FindOwnedVolumes
+	mock.lockFindOwnedVolumes.RUnlock()
 	return calls
 }
 
@@ -1460,5 +1712,45 @@ func (mock *TargetMock) WithAdditionalRootCertificateCalls() []struct {
 	mock.lockWithAdditionalRootCertificate.RLock()
 	calls = mock.calls.WithAdditionalRootCertificate
 	mock.lockWithAdditionalRootCertificate.RUnlock()
+	return calls
+}
+
+// WorkerVolumeComplete calls WorkerVolumeCompleteFunc.
+func (mock *TargetMock) WorkerVolumeComplete(ctx context.Context, poolName string, volumeName string) (bool, error) {
+	if mock.WorkerVolumeCompleteFunc == nil {
+		panic("TargetMock.WorkerVolumeCompleteFunc: method is nil but Target.WorkerVolumeComplete was just called")
+	}
+	callInfo := struct {
+		Ctx        context.Context
+		PoolName   string
+		VolumeName string
+	}{
+		Ctx:        ctx,
+		PoolName:   poolName,
+		VolumeName: volumeName,
+	}
+	mock.lockWorkerVolumeComplete.Lock()
+	mock.calls.WorkerVolumeComplete = append(mock.calls.WorkerVolumeComplete, callInfo)
+	mock.lockWorkerVolumeComplete.Unlock()
+	return mock.WorkerVolumeCompleteFunc(ctx, poolName, volumeName)
+}
+
+// WorkerVolumeCompleteCalls gets all the calls that were made to WorkerVolumeComplete.
+// Check the length with:
+//
+//	len(mockedTarget.WorkerVolumeCompleteCalls())
+func (mock *TargetMock) WorkerVolumeCompleteCalls() []struct {
+	Ctx        context.Context
+	PoolName   string
+	VolumeName string
+} {
+	var calls []struct {
+		Ctx        context.Context
+		PoolName   string
+		VolumeName string
+	}
+	mock.lockWorkerVolumeComplete.RLock()
+	calls = mock.calls.WorkerVolumeComplete
+	mock.lockWorkerVolumeComplete.RUnlock()
 	return calls
 }

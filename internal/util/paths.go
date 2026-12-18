@@ -1,15 +1,39 @@
 package util
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/FuturFusion/migration-manager/internal/version"
 )
 
-// WorkerVolume represents the name of the storage volume containing the migration worker.
-func WorkerVolume(arch string) string {
-	return "migration-worker-" + arch + "-" + version.GoVersion()
+// The frozen parts of the worker device name.
+const (
+	workerDevicePrefix = "migration-worker-"
+	workerDeviceSuffix = "-v0.8.4"
+)
+
+// WorkerDevice is the device name of the worker volume in a migration VM. It is frozen at the name of release 0.8.4
+// on purpose: VMs that any build created must stay recognisable for finalization and cleanup.
+func WorkerDevice(arch string) string {
+	return workerDevicePrefix + arch + workerDeviceSuffix
+}
+
+// IsWorkerDevice reports whether a device name is the worker device of some architecture, also of an architecture
+// spelled another way than the one that the instance reports. Only the memory check uses it: finalization, cleanup
+// and the watchdog check the exact name.
+func IsWorkerDevice(name string) bool {
+	return strings.HasPrefix(name, workerDevicePrefix) && strings.HasSuffix(name, workerDeviceSuffix)
+}
+
+// WorkerVolume returns the name of the storage volume containing the migration worker: the architecture and the
+// first 16 bytes of the worker digest (the raw worker image and the worker binary), so that a changed image or binary
+// gets a new volume. It never equals a name that carries a release version.
+func WorkerVolume(arch string, digest [sha256.Size]byte) string {
+	return "migration-worker-" + arch + "-" + hex.EncodeToString(digest[:16])
 }
 
 // RawWorkerImage represents the raw worker image supplied to an Incus target.

@@ -1,6 +1,8 @@
 package migration_test
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -187,6 +189,29 @@ func TestInstance_MatchesCriteriaTags(t *testing.T) {
 	}
 }
 
+func TestInstance_IncludeExpressionRuntimeIsolation(t *testing.T) {
+	instance := migration.Instance{}
+
+	for _, expression := range []string{
+		"source",
+		"path_base('tag1')",
+	} {
+		t.Run(expression, func(t *testing.T) {
+			got, err := instance.MatchesCriteria(expression, false)
+
+			require.False(t, got)
+			require.Error(t, err)
+			require.Contains(t, err.Error(),
+				`Include expression "`+expression+`" does not evaluate to boolean result:`)
+		})
+	}
+
+	t.Run("ordinary compiler accepts invalid path argument", func(t *testing.T) {
+		_, _, err := instance.CompileIncludeExpression("path_base(1)", false)
+		require.NoError(t, err)
+	})
+}
+
 func TestInstance_ApplyUpdatesSDNTags(t *testing.T) {
 	instance := func(tags []api.InstancePropertiesSDNTag) migration.Instance {
 		return migration.Instance{
@@ -238,6 +263,88 @@ func TestInstance_ApplyUpdatesSDNTags(t *testing.T) {
 
 			require.Equal(t, tc.want, got.Properties.SDNTags)
 			require.Equal(t, tc.wantUpdated, updated)
+		})
+	}
+}
+
+// The snapshot rule blocks the warm migration of a VM with snapshots that MMv2 did not create, unless the batch allows it.
+func TestInstance_DisabledReasonExistingSnapshots(t *testing.T) {
+	snapshots := func(names ...string) []api.InstancePropertiesSnapshot {
+		s := make([]api.InstancePropertiesSnapshot, 0, len(names))
+		for _, name := range names {
+			s = append(s, api.InstancePropertiesSnapshot{Name: name})
+		}
+
+		return s
+	}
+
+	base := migration.Instance{SourceType: api.SOURCETYPE_VMWARE, Properties: api.InstanceProperties{
+		InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Name: "vm1", Architecture: "x86_64"},
+		Location:                       "/dc/vm/vm1",
+		OS:                             "os",
+		OSDescription:                  "Debian",
+		BackgroundImport:               true,
+		Disks:                          []api.InstancePropertiesDisk{{Name: "disk0", Supported: true, BackgroundImportVerified: true}},
+	}}
+
+	tests := []struct {
+		name      string
+		edit      func(*migration.Instance)
+		overrides api.InstanceRestrictionOverride
+		reason    migration.DisabledReason // empty: not blocked
+		names     string                   // the quoted names in the message
+	}{
+		{name: "warm VM without snapshots"},
+		{name: "warm VM with a snapshot", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("nightly") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"nightly"`},
+		{name: "cold VM with a snapshot", edit: func(i *migration.Instance) {
+			i.Properties.BackgroundImport = false
+			i.Properties.Snapshots = snapshots("nightly")
+		}, overrides: api.InstanceRestrictionOverride{AllowNoBackgroundImport: true}},
+		{name: "only the snapshot of MMv2", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("incusMigration") }},
+		{name: "the snapshot of MMv2 and another", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("incusMigration", "nightly") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"nightly"`},
+		{name: "another letter case", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("IncusMigration") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"IncusMigration"`},
+		{name: "sorted names", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("zeta", "alpha") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"alpha", "zeta"`},
+		{name: "sorted before quoting", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("a b", "a") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"a", "a b"`},
+		{name: "a quote in a name", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("say \"hi\"") }, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"say \"hi\""`},
+		{name: "batch override", edit: func(i *migration.Instance) { i.Properties.Snapshots = snapshots("nightly") }, overrides: api.InstanceRestrictionOverride{AllowExistingSnapshots: true}},
+		{name: "ignored restrictions", edit: func(i *migration.Instance) {
+			i.Overrides.IgnoreRestrictions = true
+			i.Properties.Snapshots = snapshots("nightly")
+		}},
+		{name: "manually disabled first", edit: func(i *migration.Instance) {
+			i.Overrides.DisableMigration = true
+			i.Properties.Snapshots = snapshots("nightly")
+		}, reason: migration.DISABLEDREASON_MANUALLY_DISABLED},
+		{name: "unsupported disk first", edit: func(i *migration.Instance) {
+			i.Properties.Disks[0].Supported = false
+			i.Properties.Snapshots = snapshots("nightly")
+		}, reason: migration.DISABLEDREASON_UNSUPPORTED_DISK_SNAPSHOT},
+		{name: "disks not verified yet", edit: func(i *migration.Instance) {
+			i.Properties.Disks[0].BackgroundImportVerified = false
+			i.Properties.Snapshots = snapshots("nightly")
+		}, overrides: api.InstanceRestrictionOverride{AllowNoBackgroundImport: true}, reason: migration.DISABLEDREASON_EXISTING_SNAPSHOTS, names: `"nightly"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := base
+			inst.Properties.Disks = slices.Clone(base.Properties.Disks)
+			if tc.edit != nil {
+				tc.edit(&inst)
+			}
+
+			err := inst.DisabledReason(tc.overrides)
+			if tc.reason == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			var disabled migration.ErrDisabled
+			require.ErrorAs(t, err, &disabled)
+			require.Equal(t, tc.reason, disabled.Reason())
+			if tc.names != "" {
+				require.Equal(t, fmt.Sprintf("Warm migration is blocked: the VM has snapshots (%s, including any snapshots beneath them). If a snapshot existed when change tracking (CBT) was enabled, background copies can miss changed data. Remove the snapshots and reset change tracking on the source VM; before the VM is queued, the Enable background import action does both (it powers the VM off during the action). The block clears after the next inventory sync. Or set the batch override allow_existing_snapshots after you confirm, for every VM of the batch with snapshots, that every snapshot was taken after CBT was last enabled.", tc.names), err.Error())
+			}
 		})
 	}
 }

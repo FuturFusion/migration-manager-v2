@@ -25,6 +25,9 @@ var _ migration.TargetEndpoint = &TargetEndpointMock{}
 //			ConnectFunc: func(ctx context.Context) error {
 //				panic("mock out the Connect method")
 //			},
+//			DisconnectFunc: func(ctx context.Context) error {
+//				panic("mock out the Disconnect method")
+//			},
 //			DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
 //				panic("mock out the DoBasicConnectivityCheck method")
 //			},
@@ -41,6 +44,9 @@ type TargetEndpointMock struct {
 	// ConnectFunc mocks the Connect method.
 	ConnectFunc func(ctx context.Context) error
 
+	// DisconnectFunc mocks the Disconnect method.
+	DisconnectFunc func(ctx context.Context) error
+
 	// DoBasicConnectivityCheckFunc mocks the DoBasicConnectivityCheck method.
 	DoBasicConnectivityCheckFunc func() (api.ExternalConnectivityStatus, *x509.Certificate)
 
@@ -54,6 +60,11 @@ type TargetEndpointMock struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 		}
+		// Disconnect holds details about calls to the Disconnect method.
+		Disconnect []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+		}
 		// DoBasicConnectivityCheck holds details about calls to the DoBasicConnectivityCheck method.
 		DoBasicConnectivityCheck []struct {
 		}
@@ -62,6 +73,7 @@ type TargetEndpointMock struct {
 		}
 	}
 	lockConnect                  sync.RWMutex
+	lockDisconnect               sync.RWMutex
 	lockDoBasicConnectivityCheck sync.RWMutex
 	lockIsWaitingForOIDCTokens   sync.RWMutex
 }
@@ -95,6 +107,38 @@ func (mock *TargetEndpointMock) ConnectCalls() []struct {
 	mock.lockConnect.RLock()
 	calls = mock.calls.Connect
 	mock.lockConnect.RUnlock()
+	return calls
+}
+
+// Disconnect calls DisconnectFunc.
+func (mock *TargetEndpointMock) Disconnect(ctx context.Context) error {
+	if mock.DisconnectFunc == nil {
+		panic("TargetEndpointMock.DisconnectFunc: method is nil but TargetEndpoint.Disconnect was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+	}{
+		Ctx: ctx,
+	}
+	mock.lockDisconnect.Lock()
+	mock.calls.Disconnect = append(mock.calls.Disconnect, callInfo)
+	mock.lockDisconnect.Unlock()
+	return mock.DisconnectFunc(ctx)
+}
+
+// DisconnectCalls gets all the calls that were made to Disconnect.
+// Check the length with:
+//
+//	len(mockedTargetEndpoint.DisconnectCalls())
+func (mock *TargetEndpointMock) DisconnectCalls() []struct {
+	Ctx context.Context
+} {
+	var calls []struct {
+		Ctx context.Context
+	}
+	mock.lockDisconnect.RLock()
+	calls = mock.calls.Disconnect
+	mock.lockDisconnect.RUnlock()
 	return calls
 }
 

@@ -36,6 +36,9 @@ var _ migration.SourceRepo = &SourceRepoMock{}
 //			GetByNameFunc: func(ctx context.Context, name string) (*migration.Source, error) {
 //				panic("mock out the GetByName method")
 //			},
+//			MarkLoginRefusedFunc: func(ctx context.Context, name string, original migration.RefusedLoginProperties) (bool, error) {
+//				panic("mock out the MarkLoginRefused method")
+//			},
 //			RenameFunc: func(ctx context.Context, oldName string, newName string) error {
 //				panic("mock out the Rename method")
 //			},
@@ -63,6 +66,9 @@ type SourceRepoMock struct {
 
 	// GetByNameFunc mocks the GetByName method.
 	GetByNameFunc func(ctx context.Context, name string) (*migration.Source, error)
+
+	// MarkLoginRefusedFunc mocks the MarkLoginRefused method.
+	MarkLoginRefusedFunc func(ctx context.Context, name string, original migration.RefusedLoginProperties) (bool, error)
 
 	// RenameFunc mocks the Rename method.
 	RenameFunc func(ctx context.Context, oldName string, newName string) error
@@ -107,6 +113,15 @@ type SourceRepoMock struct {
 			// Name is the name argument value.
 			Name string
 		}
+		// MarkLoginRefused holds details about calls to the MarkLoginRefused method.
+		MarkLoginRefused []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Name is the name argument value.
+			Name string
+			// Original is the original argument value.
+			Original migration.RefusedLoginProperties
+		}
 		// Rename holds details about calls to the Rename method.
 		Rename []struct {
 			// Ctx is the ctx argument value.
@@ -126,13 +141,14 @@ type SourceRepoMock struct {
 			Source migration.Source
 		}
 	}
-	lockCreate       sync.RWMutex
-	lockDeleteByName sync.RWMutex
-	lockGetAll       sync.RWMutex
-	lockGetAllNames  sync.RWMutex
-	lockGetByName    sync.RWMutex
-	lockRename       sync.RWMutex
-	lockUpdate       sync.RWMutex
+	lockCreate           sync.RWMutex
+	lockDeleteByName     sync.RWMutex
+	lockGetAll           sync.RWMutex
+	lockGetAllNames      sync.RWMutex
+	lockGetByName        sync.RWMutex
+	lockMarkLoginRefused sync.RWMutex
+	lockRename           sync.RWMutex
+	lockUpdate           sync.RWMutex
 }
 
 // Create calls CreateFunc.
@@ -312,6 +328,46 @@ func (mock *SourceRepoMock) GetByNameCalls() []struct {
 	mock.lockGetByName.RLock()
 	calls = mock.calls.GetByName
 	mock.lockGetByName.RUnlock()
+	return calls
+}
+
+// MarkLoginRefused calls MarkLoginRefusedFunc.
+func (mock *SourceRepoMock) MarkLoginRefused(ctx context.Context, name string, original migration.RefusedLoginProperties) (bool, error) {
+	if mock.MarkLoginRefusedFunc == nil {
+		panic("SourceRepoMock.MarkLoginRefusedFunc: method is nil but SourceRepo.MarkLoginRefused was just called")
+	}
+	callInfo := struct {
+		Ctx      context.Context
+		Name     string
+		Original migration.RefusedLoginProperties
+	}{
+		Ctx:      ctx,
+		Name:     name,
+		Original: original,
+	}
+	mock.lockMarkLoginRefused.Lock()
+	mock.calls.MarkLoginRefused = append(mock.calls.MarkLoginRefused, callInfo)
+	mock.lockMarkLoginRefused.Unlock()
+	return mock.MarkLoginRefusedFunc(ctx, name, original)
+}
+
+// MarkLoginRefusedCalls gets all the calls that were made to MarkLoginRefused.
+// Check the length with:
+//
+//	len(mockedSourceRepo.MarkLoginRefusedCalls())
+func (mock *SourceRepoMock) MarkLoginRefusedCalls() []struct {
+	Ctx      context.Context
+	Name     string
+	Original migration.RefusedLoginProperties
+} {
+	var calls []struct {
+		Ctx      context.Context
+		Name     string
+		Original migration.RefusedLoginProperties
+	}
+	mock.lockMarkLoginRefused.RLock()
+	calls = mock.calls.MarkLoginRefused
+	mock.lockMarkLoginRefused.RUnlock()
 	return calls
 }
 

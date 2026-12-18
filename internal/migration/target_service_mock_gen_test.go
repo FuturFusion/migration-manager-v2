@@ -38,23 +38,14 @@ var _ migration.TargetService = &TargetServiceMock{}
 //			GetCachedCreationsFunc: func(targetName string) int {
 //				panic("mock out the GetCachedCreations method")
 //			},
-//			GetCachedImportsFunc: func(targetName string) int {
-//				panic("mock out the GetCachedImports method")
-//			},
 //			InitCreateCacheFunc: func(initial map[string]int) error {
 //				panic("mock out the InitCreateCache method")
 //			},
-//			InitImportCacheFunc: func(initial map[string]int) error {
-//				panic("mock out the InitImportCache method")
-//			},
-//			RecordActiveImportFunc: func(targetName string)  {
-//				panic("mock out the RecordActiveImport method")
+//			PrepareUpdateFunc: func(ctx context.Context, target *migration.Target) error {
+//				panic("mock out the PrepareUpdate method")
 //			},
 //			RecordCreationFunc: func(targetName string)  {
 //				panic("mock out the RecordCreation method")
-//			},
-//			RemoveActiveImportFunc: func(targetName string)  {
-//				panic("mock out the RemoveActiveImport method")
 //			},
 //			RemoveCreationFunc: func(targetName string)  {
 //				panic("mock out the RemoveCreation method")
@@ -87,23 +78,14 @@ type TargetServiceMock struct {
 	// GetCachedCreationsFunc mocks the GetCachedCreations method.
 	GetCachedCreationsFunc func(targetName string) int
 
-	// GetCachedImportsFunc mocks the GetCachedImports method.
-	GetCachedImportsFunc func(targetName string) int
-
 	// InitCreateCacheFunc mocks the InitCreateCache method.
 	InitCreateCacheFunc func(initial map[string]int) error
 
-	// InitImportCacheFunc mocks the InitImportCache method.
-	InitImportCacheFunc func(initial map[string]int) error
-
-	// RecordActiveImportFunc mocks the RecordActiveImport method.
-	RecordActiveImportFunc func(targetName string)
+	// PrepareUpdateFunc mocks the PrepareUpdate method.
+	PrepareUpdateFunc func(ctx context.Context, target *migration.Target) error
 
 	// RecordCreationFunc mocks the RecordCreation method.
 	RecordCreationFunc func(targetName string)
-
-	// RemoveActiveImportFunc mocks the RemoveActiveImport method.
-	RemoveActiveImportFunc func(targetName string)
 
 	// RemoveCreationFunc mocks the RemoveCreation method.
 	RemoveCreationFunc func(targetName string)
@@ -149,33 +131,20 @@ type TargetServiceMock struct {
 			// TargetName is the targetName argument value.
 			TargetName string
 		}
-		// GetCachedImports holds details about calls to the GetCachedImports method.
-		GetCachedImports []struct {
-			// TargetName is the targetName argument value.
-			TargetName string
-		}
 		// InitCreateCache holds details about calls to the InitCreateCache method.
 		InitCreateCache []struct {
 			// Initial is the initial argument value.
 			Initial map[string]int
 		}
-		// InitImportCache holds details about calls to the InitImportCache method.
-		InitImportCache []struct {
-			// Initial is the initial argument value.
-			Initial map[string]int
-		}
-		// RecordActiveImport holds details about calls to the RecordActiveImport method.
-		RecordActiveImport []struct {
-			// TargetName is the targetName argument value.
-			TargetName string
+		// PrepareUpdate holds details about calls to the PrepareUpdate method.
+		PrepareUpdate []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Target is the target argument value.
+			Target *migration.Target
 		}
 		// RecordCreation holds details about calls to the RecordCreation method.
 		RecordCreation []struct {
-			// TargetName is the targetName argument value.
-			TargetName string
-		}
-		// RemoveActiveImport holds details about calls to the RemoveActiveImport method.
-		RemoveActiveImport []struct {
 			// TargetName is the targetName argument value.
 			TargetName string
 		}
@@ -200,12 +169,9 @@ type TargetServiceMock struct {
 	lockGetAllNames        sync.RWMutex
 	lockGetByName          sync.RWMutex
 	lockGetCachedCreations sync.RWMutex
-	lockGetCachedImports   sync.RWMutex
 	lockInitCreateCache    sync.RWMutex
-	lockInitImportCache    sync.RWMutex
-	lockRecordActiveImport sync.RWMutex
+	lockPrepareUpdate      sync.RWMutex
 	lockRecordCreation     sync.RWMutex
-	lockRemoveActiveImport sync.RWMutex
 	lockRemoveCreation     sync.RWMutex
 	lockUpdate             sync.RWMutex
 }
@@ -414,38 +380,6 @@ func (mock *TargetServiceMock) GetCachedCreationsCalls() []struct {
 	return calls
 }
 
-// GetCachedImports calls GetCachedImportsFunc.
-func (mock *TargetServiceMock) GetCachedImports(targetName string) int {
-	if mock.GetCachedImportsFunc == nil {
-		panic("TargetServiceMock.GetCachedImportsFunc: method is nil but TargetService.GetCachedImports was just called")
-	}
-	callInfo := struct {
-		TargetName string
-	}{
-		TargetName: targetName,
-	}
-	mock.lockGetCachedImports.Lock()
-	mock.calls.GetCachedImports = append(mock.calls.GetCachedImports, callInfo)
-	mock.lockGetCachedImports.Unlock()
-	return mock.GetCachedImportsFunc(targetName)
-}
-
-// GetCachedImportsCalls gets all the calls that were made to GetCachedImports.
-// Check the length with:
-//
-//	len(mockedTargetService.GetCachedImportsCalls())
-func (mock *TargetServiceMock) GetCachedImportsCalls() []struct {
-	TargetName string
-} {
-	var calls []struct {
-		TargetName string
-	}
-	mock.lockGetCachedImports.RLock()
-	calls = mock.calls.GetCachedImports
-	mock.lockGetCachedImports.RUnlock()
-	return calls
-}
-
 // InitCreateCache calls InitCreateCacheFunc.
 func (mock *TargetServiceMock) InitCreateCache(initial map[string]int) error {
 	if mock.InitCreateCacheFunc == nil {
@@ -478,67 +412,39 @@ func (mock *TargetServiceMock) InitCreateCacheCalls() []struct {
 	return calls
 }
 
-// InitImportCache calls InitImportCacheFunc.
-func (mock *TargetServiceMock) InitImportCache(initial map[string]int) error {
-	if mock.InitImportCacheFunc == nil {
-		panic("TargetServiceMock.InitImportCacheFunc: method is nil but TargetService.InitImportCache was just called")
+// PrepareUpdate calls PrepareUpdateFunc.
+func (mock *TargetServiceMock) PrepareUpdate(ctx context.Context, target *migration.Target) error {
+	if mock.PrepareUpdateFunc == nil {
+		panic("TargetServiceMock.PrepareUpdateFunc: method is nil but TargetService.PrepareUpdate was just called")
 	}
 	callInfo := struct {
-		Initial map[string]int
+		Ctx    context.Context
+		Target *migration.Target
 	}{
-		Initial: initial,
+		Ctx:    ctx,
+		Target: target,
 	}
-	mock.lockInitImportCache.Lock()
-	mock.calls.InitImportCache = append(mock.calls.InitImportCache, callInfo)
-	mock.lockInitImportCache.Unlock()
-	return mock.InitImportCacheFunc(initial)
+	mock.lockPrepareUpdate.Lock()
+	mock.calls.PrepareUpdate = append(mock.calls.PrepareUpdate, callInfo)
+	mock.lockPrepareUpdate.Unlock()
+	return mock.PrepareUpdateFunc(ctx, target)
 }
 
-// InitImportCacheCalls gets all the calls that were made to InitImportCache.
+// PrepareUpdateCalls gets all the calls that were made to PrepareUpdate.
 // Check the length with:
 //
-//	len(mockedTargetService.InitImportCacheCalls())
-func (mock *TargetServiceMock) InitImportCacheCalls() []struct {
-	Initial map[string]int
+//	len(mockedTargetService.PrepareUpdateCalls())
+func (mock *TargetServiceMock) PrepareUpdateCalls() []struct {
+	Ctx    context.Context
+	Target *migration.Target
 } {
 	var calls []struct {
-		Initial map[string]int
+		Ctx    context.Context
+		Target *migration.Target
 	}
-	mock.lockInitImportCache.RLock()
-	calls = mock.calls.InitImportCache
-	mock.lockInitImportCache.RUnlock()
-	return calls
-}
-
-// RecordActiveImport calls RecordActiveImportFunc.
-func (mock *TargetServiceMock) RecordActiveImport(targetName string) {
-	if mock.RecordActiveImportFunc == nil {
-		panic("TargetServiceMock.RecordActiveImportFunc: method is nil but TargetService.RecordActiveImport was just called")
-	}
-	callInfo := struct {
-		TargetName string
-	}{
-		TargetName: targetName,
-	}
-	mock.lockRecordActiveImport.Lock()
-	mock.calls.RecordActiveImport = append(mock.calls.RecordActiveImport, callInfo)
-	mock.lockRecordActiveImport.Unlock()
-	mock.RecordActiveImportFunc(targetName)
-}
-
-// RecordActiveImportCalls gets all the calls that were made to RecordActiveImport.
-// Check the length with:
-//
-//	len(mockedTargetService.RecordActiveImportCalls())
-func (mock *TargetServiceMock) RecordActiveImportCalls() []struct {
-	TargetName string
-} {
-	var calls []struct {
-		TargetName string
-	}
-	mock.lockRecordActiveImport.RLock()
-	calls = mock.calls.RecordActiveImport
-	mock.lockRecordActiveImport.RUnlock()
+	mock.lockPrepareUpdate.RLock()
+	calls = mock.calls.PrepareUpdate
+	mock.lockPrepareUpdate.RUnlock()
 	return calls
 }
 
@@ -571,38 +477,6 @@ func (mock *TargetServiceMock) RecordCreationCalls() []struct {
 	mock.lockRecordCreation.RLock()
 	calls = mock.calls.RecordCreation
 	mock.lockRecordCreation.RUnlock()
-	return calls
-}
-
-// RemoveActiveImport calls RemoveActiveImportFunc.
-func (mock *TargetServiceMock) RemoveActiveImport(targetName string) {
-	if mock.RemoveActiveImportFunc == nil {
-		panic("TargetServiceMock.RemoveActiveImportFunc: method is nil but TargetService.RemoveActiveImport was just called")
-	}
-	callInfo := struct {
-		TargetName string
-	}{
-		TargetName: targetName,
-	}
-	mock.lockRemoveActiveImport.Lock()
-	mock.calls.RemoveActiveImport = append(mock.calls.RemoveActiveImport, callInfo)
-	mock.lockRemoveActiveImport.Unlock()
-	mock.RemoveActiveImportFunc(targetName)
-}
-
-// RemoveActiveImportCalls gets all the calls that were made to RemoveActiveImport.
-// Check the length with:
-//
-//	len(mockedTargetService.RemoveActiveImportCalls())
-func (mock *TargetServiceMock) RemoveActiveImportCalls() []struct {
-	TargetName string
-} {
-	var calls []struct {
-		TargetName string
-	}
-	mock.lockRemoveActiveImport.RLock()
-	calls = mock.calls.RemoveActiveImport
-	mock.lockRemoveActiveImport.RUnlock()
 	return calls
 }
 

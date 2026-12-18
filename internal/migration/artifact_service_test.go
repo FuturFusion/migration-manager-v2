@@ -177,10 +177,11 @@ func TestArtifact_Create(t *testing.T) {
 
 func TestArtifact_HasRequiredArtifactsForInstance(t *testing.T) {
 	cases := []struct {
-		name      string
-		artifacts []api.Artifact
-		instance  migration.Instance
-		assertErr require.ErrorAssertionFunc
+		name        string
+		artifacts   []api.Artifact
+		instance    migration.Instance
+		diskLibrary api.DiskLibrary
+		assertErr   require.ErrorAssertionFunc
 	}{
 		{
 			name:      "success - linux from unknown source (no artifact)",
@@ -342,6 +343,33 @@ func TestArtifact_HasRequiredArtifactsForInstance(t *testing.T) {
 			}},
 			instance: migration.Instance{SourceType: api.SOURCETYPE_VMWARE},
 		},
+		{
+			name:        "success - linux from vmware with openvddk (no sdk)",
+			assertErr:   require.NoError,
+			instance:    migration.Instance{SourceType: api.SOURCETYPE_VMWARE},
+			diskLibrary: api.DISKLIBRARY_OPENVDDK,
+		},
+		{
+			name:      "success - linux from vmware with openvddk (incomplete sdk record)",
+			assertErr: require.NoError,
+			artifacts: []api.Artifact{{
+				ArtifactPost: api.ArtifactPost{Type: api.ARTIFACTTYPE_SDK, ArtifactPut: api.ArtifactPut{SourceType: api.SOURCETYPE_VMWARE}},
+			}},
+			instance:    migration.Instance{SourceType: api.SOURCETYPE_VMWARE},
+			diskLibrary: api.DISKLIBRARY_OPENVDDK,
+		},
+		{
+			name:        "error - linux from vmware with openvddk on aarch64",
+			assertErr:   require.Error,
+			instance:    migration.Instance{SourceType: api.SOURCETYPE_VMWARE, Properties: api.InstanceProperties{InstancePropertiesConfigurable: api.InstancePropertiesConfigurable{Architecture: "aarch64"}}},
+			diskLibrary: api.DISKLIBRARY_OPENVDDK,
+		},
+		{
+			name:        "error - linux from vmware with an unknown disk library",
+			assertErr:   require.Error,
+			instance:    migration.Instance{SourceType: api.SOURCETYPE_VMWARE},
+			diskLibrary: "bogus",
+		},
 	}
 
 	for i, tc := range cases {
@@ -367,7 +395,12 @@ func TestArtifact_HasRequiredArtifactsForInstance(t *testing.T) {
 				}
 			}
 
-			tc.assertErr(t, artifactSvc.HasRequiredArtifactsForInstance(artifacts, tc.instance))
+			diskLibrary := tc.diskLibrary
+			if diskLibrary == "" {
+				diskLibrary = api.DISKLIBRARY_VMWARE
+			}
+
+			tc.assertErr(t, artifactSvc.HasRequiredArtifactsForInstance(artifacts, tc.instance, diskLibrary))
 		})
 	}
 }

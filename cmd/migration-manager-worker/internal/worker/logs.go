@@ -18,6 +18,28 @@ import (
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
 
+const failedReportLogLimit = 1 << 20
+
+// readFailedLogTail keeps any bytes read even if the file shrinks after Stat.
+func readFailedLogTail(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	size := max(0, info.Size())
+	offset := max(0, size-failedReportLogLimit)
+	data := make([]byte, size-offset)
+	n, err := file.ReadAt(data, offset)
+	return data[:n], err
+}
+
 // StartLogForwarding returns a function that stops uploads and flushes remaining logs.
 func (w *Worker) StartLogForwarding(ctx context.Context) func() {
 	// The boot ID keeps the same session when systemd restarts the worker process.
@@ -57,6 +79,9 @@ func (w *Worker) StartLogForwarding(ctx context.Context) func() {
 		cancel()
 		<-done
 		w.flushLogs()
+
+		// No request to the migration manager follows the final flush.
+		w.daemonClient().CloseIdleConnections()
 	}
 }
 
@@ -73,27 +98,26 @@ func (w *Worker) flushLogs() {
 	}
 }
 
-func (w *Worker) sendLogs(ctx context.Context, batch api.WorkerLogBatch) (int64, error) {
+func (w *Worker) sendLogs(ctx context.Context, batch api.WorkerLogBatch) (_ int64, err error) {
+	defer func() { err = w.redact(err) }()
+
 	content, err := json.Marshal(batch)
 	if err != nil {
 		return 0, err
 	}
 
-	req, client, err := w.makeRequest("/internal/worker/"+w.uuid+"/:logs", http.MethodPost, "secret="+w.token, bytes.NewReader(content))
+	req, err := w.newRequest(ctx, "/internal/worker/"+w.uuid+"/:logs", http.MethodPost, "", bytes.NewReader(content))
 	if err != nil {
 		return 0, err
 	}
 
-	defer client.CloseIdleConnections()
-
-	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := w.send(req)
 	if err != nil {
 		return 0, err
 	}
 
-	defer resp.Body.Close()
+	defer closeBody(resp)
 
 	return decodeLogOffset(resp)
 }

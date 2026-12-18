@@ -2,7 +2,8 @@
 
 Some external files are required for migrations to take place.
 
-* All VMware VMs require the VMware VIX disklib (VDDK) tarball to be imported into Migration Manager
+* [VMware sources](sources/vmware.md#disk-library) default to OpenVDDK, built into `x86_64` worker images. Migrations queued with `vmware` require the VMware VIX disklib (VDDK) tarball, including migrations already queued at upgrade.
+  The tarball must contain a single VDDK installation with `lib64/libvixDiskLib.so.8`, `.7` or `.6`. The top folder can have any name.
 
 * Windows VMs require the [virtio-win drivers](https://github.com/virtio-win/virtio-win-pkg-scripts/blob/master/README.md) to be imported into Migration Manager
 
@@ -10,7 +11,7 @@ Some external files are required for migrations to take place.
 
 ````{group-tab} Web interface
 
-Use `Setup` for common artifacts like the VMware VIX SDK or the Windows VirtIO drivers for `x86_64`:
+Use `Setup` to upload the Windows VirtIO drivers for `x86_64`, the VMware VIX SDK, or both.
 
 ![Artifact setup](../images/artifacts-setup.png)
 
@@ -22,7 +23,7 @@ Use `Create artifact` for customized artifacts for particular operating systems,
 
 ````{group-tab} Command line
 
-Adding the VMware SDK
+Adding the VMware SDK (for migrations queued with `vmware`)
 
     migration-manager artifact upload sdk vmware /path/to/VMware-vix-disklib.tar.gz
 

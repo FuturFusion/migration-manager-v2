@@ -1,5 +1,10 @@
 import { APIResponse } from "types/response";
-import { SystemNetwork, SystemSecurity, SystemSettings } from "types/settings";
+import {
+  SystemCertificateStatus,
+  SystemNetwork,
+  SystemSecurity,
+  SystemSettings,
+} from "types/settings";
 
 export const fetchSystemNetwork = (): Promise<SystemNetwork> => {
   return new Promise((resolve, reject) => {
@@ -60,6 +65,22 @@ export const systemRestore = (
       .catch(reject);
   });
 };
+
+export const fetchSystemCertificateStatus =
+  (): Promise<SystemCertificateStatus> => {
+    return new Promise((resolve, reject) => {
+      fetch(`/1.0/system/certificate`)
+        .then((response) => {
+          if (!response.ok) {
+            throw Error("Unable to load server certificate status.");
+          }
+
+          return response.json();
+        })
+        .then((data) => resolve(data.metadata))
+        .catch(reject);
+    });
+  };
 
 export const updateSystemCertificate = (
   body: string,

@@ -3,14 +3,20 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
-	"slices"
-	"strings"
+	"os"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	incusAPI "github.com/lxc/incus/v7/shared/api"
 
+	"github.com/FuturFusion/migration-manager/internal/logger"
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
@@ -24,38 +30,39 @@ import (
 var workerUpdateCmd = APIEndpoint{
 	Path: "worker/{uuid}/:update",
 
-	Post: APIEndpointAction{Handler: workerUpdatePost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: TokenAuthenticate},
+	Post: APIEndpointAction{Handler: workerUpdatePost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: workerPathAuthenticate},
 }
 
 var workerCommandCmd = APIEndpoint{
 	Path: "worker/{uuid}/:command",
 
-	Post: APIEndpointAction{Handler: workerCommandPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: TokenAuthenticate},
+	Post: APIEndpointAction{Handler: workerCommandPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: workerPathAuthenticate},
 }
 
-func instanceUUIDFromRequestURL(r *http.Request) (uuid.UUID, error) {
-	// Only allow GET and POST methods.
-	if r.Method != http.MethodPost {
-		return uuid.Nil, fmt.Errorf("Expected method %q, but received method %q", http.MethodPost, r.Method)
+// A worker can retry a timed-out poll while its previous power check is still running.
+var commandRequests sync.Map // uuid.UUID -> struct{}
+
+const (
+	finalPowerCheckTimeout = 2 * time.Minute
+	finalPowerReadTimeout  = 90 * time.Second
+)
+
+// Keep the worker attempt even if the request ends during the check.
+func (d *Daemon) finalPowerCheckContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), finalPowerCheckTimeout)
+	if d.ShutdownCtx == nil {
+		return ctx, cancel
 	}
 
-	// Limit to just worker status updates
-	// /internal/worker/{uuid}/{:action}
-	pathParts := strings.Split(r.URL.Path, "/")
-	if len(pathParts) != 5 {
-		return uuid.Nil, fmt.Errorf("Invalid request URL path: %q", r.URL.Path)
+	stop := context.AfterFunc(d.ShutdownCtx, cancel)
+	if d.ShutdownCtx.Err() != nil {
+		cancel()
 	}
 
-	if pathParts[1] != "internal" && pathParts[2] != "worker" && !slices.Contains([]string{":command", ":update"}, pathParts[4]) {
-		return uuid.Nil, fmt.Errorf("Request to API path %q is not valid", r.URL.Path)
+	return ctx, func() {
+		stop()
+		cancel()
 	}
-
-	queueUUID, err := uuid.Parse(pathParts[3])
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("Invalid UUID in request URL %q: %w", r.URL.Path, err)
-	}
-
-	return queueUUID, nil
 }
 
 func workerCommandPost(d *Daemon, r *http.Request) response.Response {
@@ -64,9 +71,6 @@ func workerCommandPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// Share this lock with running worker tasks.
-	workerLock.RLock()
-	defer workerLock.RUnlock()
 	uuidString := r.PathValue("uuid")
 
 	instanceUUID, err := uuid.Parse(uuidString)
@@ -74,80 +78,97 @@ func workerCommandPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	var workerCommand migration.WorkerCommand
-	err = transaction.Do(r.Context(), func(ctx context.Context) error {
-		var err error
-		workerCommand, err = d.queue.NewWorkerCommandByInstanceUUID(r.Context(), instanceUUID)
-		if err != nil {
-			return err
+	_, loaded := commandRequests.LoadOrStore(instanceUUID, struct{}{})
+	if loaded {
+		return response.BadRequest(fmt.Errorf("Instance %q already has a command request in progress: %w", instanceUUID, migration.ErrOperationNotPermitted))
+	}
+
+	defer commandRequests.Delete(instanceUUID)
+
+	poll, err := d.queue.BeginWorkerPoll(r.Context(), instanceUUID)
+	if err != nil {
+		// A failed rollback wraps the sentinel and must still go through SmartError.
+		if err == migration.ErrWorkerEntryFailed {
+			return response.SyncResponse(true, api.WorkerCommand{Command: api.WORKERCOMMAND_IDLE})
 		}
 
-		// If we are moving into final import to shut down the VM, fetch the power state one last time.
-		if workerCommand.Command == api.WORKERCOMMAND_FINALIZE_IMPORT {
-			inst, err := d.instance.GetByUUID(ctx, instanceUUID)
-			if err != nil {
-				return err
-			}
+		return response.SmartError(err)
+	}
 
-			// If the instance has overridden power state, we can skip checking power state.
-			if inst.Overrides.StartedAfterMigration || inst.Overrides.StoppedAfterMigration {
-				return nil
-			}
+	defer poll.Abort()
+	workerCommand := poll.Command()
+	ctx := r.Context()
 
-			q, err := d.queue.GetByInstanceUUID(ctx, instanceUUID)
-			if err != nil {
-				return err
-			}
+	// The power observation of this poll is stored at the publication; the start event shows it already (#466).
+	var observed *bool
+	if poll.PowerCheckPending() {
+		var cancel context.CancelFunc
+		ctx, cancel = d.finalPowerCheckContext(ctx)
+		defer cancel()
 
-			s, err := source.NewVMSource(workerCommand.Source.ToAPI())
-			if err != nil {
-				return err
-			}
+		// Leave time for logout and publication.
+		readCtx, readCancel := context.WithTimeout(ctx, finalPowerReadTimeout)
+		defer readCancel()
 
-			ctx, cancel := context.WithTimeout(ctx, s.Timeout())
-			defer cancel()
-			err = s.Connect(ctx)
-			if err != nil {
-				return err
-			}
+		// The power check uses the stored source: the source of the command carries the disk policy of the copy (#248),
+		// and the login check and the refusal record work on the stored configuration (#270, #466). The publication
+		// checks again that the stored source is the one that the poll read.
+		stored, err := d.source.GetByName(readCtx, workerCommand.Source.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
 
-			running, err := s.IsRunning(ctx, inst.Properties.Location)
-			if err != nil {
-				return err
-			}
+		var refused []loginKey
+		running, err := d.sourcePowerState(readCtx, *stored, instanceUUID, &refused)
+		for _, key := range refused {
+			d.storeRefusal(ctx, key, "power")
+		}
 
-			if running && !q.Placement.Running {
-				q.Placement.Running = running
-				_, err = d.queue.UpdatePlacementByUUID(ctx, instanceUUID, q.Placement)
-				if err != nil {
-					return err
+		if err != nil {
+			if r.Context().Err() == nil && !errors.Is(err, errLoginSkipped) && !source.LoginRefused(err) {
+				contactErr := poll.PowerCheckFailed(r.Context())
+				if contactErr != nil {
+					slog.Debug("Failed to record worker contact after the final power check", slog.String("instance", instanceUUID.String()), logger.Err(contactErr))
 				}
 			}
+
+			return response.SmartError(err)
 		}
 
-		return nil
-	})
-	if err != nil {
-		return response.SmartError(err)
+		err = poll.MergePower(ctx, running)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		observed = &running
 	}
 
-	// Include any system level CA certificates so the worker can verify the source's TLS certificate.
-	err = workerCommand.Source.AddCACertificates(util.SystemCACertificates())
-	if err != nil {
-		return response.SmartError(err)
-	}
+	var apiSourceJSON json.RawMessage
+	if workerCommand.Source.Name != "" {
+		// Augment only the handler's copy of the source.
+		err = workerCommand.Source.AddCACertificates(util.SystemCACertificates())
+		if err != nil {
+			return response.SmartError(err)
+		}
 
-	apiSourceJSON, err := json.Marshal(workerCommand.Source.ToAPI())
-	if err != nil {
-		return response.SmartError(err)
+		apiSourceJSON, err = json.Marshal(workerCommand.Source.ToAPI())
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	getLifecycleData := func(action api.LifecycleAction) (*api.EventLifecycle, error) {
 		var eventResp api.EventLifecycle
-		err := transaction.Do(r.Context(), func(ctx context.Context) error {
+		err := transaction.Do(ctx, func(ctx context.Context) error {
 			q, err := d.queue.GetByInstanceUUID(ctx, instanceUUID)
 			if err != nil {
 				return err
+			}
+
+			if observed != nil {
+				q.Placement.Running = *observed
+				q.FinalPowerCheckPending = false
+				q.ClearPowerCheckWait()
 			}
 
 			inst, err := d.instance.GetByUUID(ctx, instanceUUID)
@@ -175,24 +196,28 @@ func workerCommandPost(d *Daemon, r *http.Request) response.Response {
 		return &eventResp, nil
 	}
 
+	var msg *api.EventLifecycle
 	switch workerCommand.Command {
 	case api.WORKERCOMMAND_IMPORT_DISKS:
-		msg, err := getLifecycleData(event.MigrationSyncStarted)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		d.logHandler.SendLifecycle(r.Context(), *msg)
+		msg, err = getLifecycleData(event.MigrationSyncStarted)
 	case api.WORKERCOMMAND_FINALIZE_IMPORT:
-		msg, err := getLifecycleData(event.MigrationFinalStarted)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		d.logHandler.SendLifecycle(r.Context(), *msg)
+		msg, err = getLifecycleData(event.MigrationFinalStarted)
 	}
 
-	d.queueHandler.RecordWorkerUpdate(instanceUUID)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// Rendering and delivery failures still consume an allowance.
+	err = poll.Complete(ctx)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	if msg != nil {
+		d.logHandler.SendLifecycle(ctx, *msg)
+	}
+
 	return response.SyncResponseETag(true, api.WorkerCommand{
 		IncusAgent:          workerCommand.IncusAgent,
 		Command:             workerCommand.Command,
@@ -203,7 +228,31 @@ func workerCommandPost(d *Daemon, r *http.Request) response.Response {
 		DistributionVersion: workerCommand.DistroVersion,
 		OSType:              workerCommand.OSType,
 		Architecture:        workerCommand.Architecture,
+		DiskLibrary:         workerCommand.DiskLibrary,
+		ExecutionID:         workerCommand.ExecutionID,
+		Cursor:              workerCommand.Cursor,
+		ForbidFullCopy:      workerCommand.ForbidFullCopy,
+		LoginGate:           loginGated(workerCommand),
 	}, workerCommand)
+}
+
+func decodeWorkerUpdate(body io.Reader) (api.WorkerResponse, error) {
+	var resp api.WorkerResponse
+	decoder := json.NewDecoder(body)
+	err := decoder.Decode(&resp)
+	if err == nil {
+		err = decoder.Decode(new(struct{}))
+		if err == io.EOF {
+			return resp, nil
+		}
+	}
+
+	var netErr net.Error
+	if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return api.WorkerResponse{}, incusAPI.StatusErrorf(http.StatusServiceUnavailable, "Worker update read timed out")
+	}
+
+	return api.WorkerResponse{}, incusAPI.StatusErrorf(http.StatusBadRequest, "Invalid worker update")
 }
 
 func workerUpdatePost(d *Daemon, r *http.Request) response.Response {
@@ -212,9 +261,6 @@ func workerUpdatePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// Share this lock with running worker tasks.
-	workerLock.RLock()
-	defer workerLock.RUnlock()
 	uuidString := r.PathValue("uuid")
 
 	instanceUUID, err := uuid.Parse(uuidString)
@@ -222,11 +268,32 @@ func workerUpdatePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// Decode the command response.
-	var resp api.WorkerResponse
-	err = json.NewDecoder(r.Body).Decode(&resp)
+	resp, err := decodeWorkerUpdate(r.Body)
 	if err != nil {
-		return response.BadRequest(err)
+		return response.SmartError(err)
+	}
+
+	err = migration.ValidateWorkerExecutionID(resp.ExecutionID)
+	if err != nil {
+		return response.SmartError(incusAPI.StatusErrorf(http.StatusBadRequest, "%s", err))
+	}
+
+	// A refusal that a failure report carries holds the source before the report is processed, so before any recovery
+	// logs in (#466). A failed lookup makes the worker send the report again.
+	if len(resp.RefusedLoginGrants) > 0 {
+		if resp.Status != api.WORKERRESPONSE_FAILED {
+			return response.BadRequest(fmt.Errorf("Only FAILED can carry refused logins"))
+		}
+
+		err = validLoginGrants(resp.RefusedLoginGrants)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+
+		err = d.reportFailedLoginGrants(r.Context(), instanceUUID, resp.RefusedLoginGrants)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	updatedEntry, err := d.queue.ProcessWorkerUpdate(r.Context(), instanceUUID, resp)
@@ -234,7 +301,29 @@ func workerUpdatePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	getLifecycleData := func(action api.LifecycleAction) (*api.EventLifecycle, error) {
+	// The service published the contact of the report after its commit, under its lock.
+	switch resp.Status {
+	case api.WORKERRESPONSE_CURSOR:
+		return response.SyncResponse(true, api.CursorAck(*resp.Cursor))
+	case api.WORKERRESPONSE_HEARTBEAT:
+		return response.SyncResponse(true, nil)
+	}
+
+	if updatedEntry.Recovery != nil {
+		err := d.restoreFailedMigration(context.WithoutCancel(r.Context()), updatedEntry.Recovery)
+		if err != nil {
+			slog.Error("Failed to recover source VM", slog.String("uuid", uuidString), logger.Err(err))
+			return response.InternalError(err)
+		}
+	}
+
+	// A failure report never announces a completion. A repeat of an accepted failure returns its entry, whose current
+	// status can be a later phase (#21).
+	if resp.Status == api.WORKERRESPONSE_FAILED {
+		return response.SyncResponse(true, nil)
+	}
+
+	sendLifecycle := func(action api.LifecycleAction) {
 		var eventResp api.EventLifecycle
 		err := transaction.Do(r.Context(), func(ctx context.Context) error {
 			inst, err := d.instance.GetByUUID(ctx, instanceUUID)
@@ -256,68 +345,145 @@ func workerUpdatePost(d *Daemon, r *http.Request) response.Response {
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			slog.Error("Failed to load worker lifecycle data", slog.String("uuid", uuidString), logger.Err(err))
+			return
 		}
 
-		return &eventResp, nil
+		d.logHandler.SendLifecycle(r.Context(), eventResp)
 	}
 
 	if updatedEntry.MigrationStatus == api.MIGRATIONSTATUS_IDLE && updatedEntry.ImportStage == migration.IMPORTSTAGE_FINAL {
-		msg, err := getLifecycleData(event.MigrationSyncCompleted)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		d.logHandler.SendLifecycle(r.Context(), *msg)
+		sendLifecycle(event.MigrationSyncCompleted)
 	} else if updatedEntry.MigrationStatus == api.MIGRATIONSTATUS_WORKER_DONE {
-		msg, err := getLifecycleData(event.MigrationFinalCompleted)
-		if err != nil {
-			return response.SmartError(err)
+		if resp.Status == api.WORKERRESPONSE_SUCCESS {
+			d.wakeState().notify(instanceUUID)
 		}
 
-		d.logHandler.SendLifecycle(r.Context(), *msg)
+		sendLifecycle(event.MigrationFinalCompleted)
 	}
 
-	if updatedEntry.MigrationStatus == api.MIGRATIONSTATUS_ERROR {
-		var src *migration.Source
-		var inst *migration.Instance
-		err := transaction.Do(r.Context(), func(ctx context.Context) error {
-			var err error
-			inst, err = d.instance.GetByUUID(ctx, instanceUUID)
-			if err != nil {
-				return err
-			}
-
-			src, err = d.source.GetByName(ctx, inst.Source)
-			if err != nil {
-				return err
-			}
-
-			return nil
-		})
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		// Power on the source VM if it was initially running.
-		if updatedEntry.Placement.Running {
-			is, err := source.NewVMSource(src.ToAPI())
-			if err != nil {
-				return response.SmartError(err)
-			}
-
-			err = is.Connect(r.Context())
-			if err != nil {
-				return response.SmartError(err)
-			}
-
-			err = is.PowerOnVM(r.Context(), inst.Properties.Location)
-			if err != nil {
-				return response.SmartError(err)
-			}
-		}
-	}
-
-	d.queueHandler.RecordWorkerUpdate(instanceUUID)
 	return response.SyncResponse(true, nil)
+}
+
+// recoverOwnedSource runs the restore that a failed migration handed to owner, before owner releases the entry. A
+// restore that does not complete stays stored for the watchdog (#236).
+func (d *Daemon) recoverOwnedSource(owner *migration.Owner) {
+	err := d.restoreErrorSource(context.Background(), owner, nil, 0)
+	if err != nil {
+		slog.Error("Failed to recover source VM", slog.String("uuid", owner.ID.String()), logger.Err(err))
+	}
+}
+
+// restoreFailedMigration runs the first restore observation of a failed migration under owner, then releases owner.
+// A settling restore is no error: the watchdog completes it (#236).
+func (d *Daemon) restoreFailedMigration(ctx context.Context, owner *migration.Owner) error {
+	defer d.queue.ReleaseEntries([]*migration.Owner{owner})
+
+	return d.restoreErrorSource(ctx, owner, nil, 0)
+}
+
+// workerRecoveryLookupTimeout bounds database access during recovery.
+const workerRecoveryLookupTimeout = 30 * time.Second
+
+func recoverWorkerSource(ctx context.Context, d *Daemon, instanceUUID uuid.UUID) error {
+	return d.withRecoverySource(ctx, instanceUUID, 0, func(ctx context.Context, s source.Source) error {
+		err := s.PowerOnVM(ctx, instanceUUID)
+		if err != nil {
+			return fmt.Errorf("Failed to power on source VM: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func (d *Daemon) withRecoverySource(ctx context.Context, instanceUUID uuid.UUID, budget time.Duration, run func(context.Context, source.Source) error) error {
+	var inst *migration.Instance
+	var src *migration.Source
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, workerRecoveryLookupTimeout)
+	err := transaction.Do(lookupCtx, func(ctx context.Context) error {
+		var err error
+		inst, err = d.instance.GetByUUID(ctx, instanceUUID)
+		if err != nil {
+			return fmt.Errorf("Failed to look up instance: %w", err)
+		}
+
+		src, err = d.source.GetByName(ctx, inst.Source)
+		if err != nil {
+			return fmt.Errorf("Failed to look up source: %w", err)
+		}
+
+		return nil
+	})
+	cancelLookup()
+	if err != nil {
+		return fmt.Errorf("Source recovery lookup failed: %w", err)
+	}
+
+	s, err := source.NewVMSource(src.ToAPI())
+	if err != nil {
+		return fmt.Errorf("Failed to construct source: %w", err)
+	}
+
+	// Use the credentials from the bounded lookup to check for a refused login.
+	if d.loginRefused(*src) {
+		return fmt.Errorf("Cannot recover the source VM: %w", errLoginSkipped)
+	}
+
+	recordCtx := ctx
+	ctx, cancel := stageContext(ctx, s.Timeout(), budget)
+	defer cancel()
+	err = s.Connect(ctx)
+	if err != nil {
+		if source.LoginRefused(err) {
+			// Bound the refusal write independently of the connection attempt.
+			writeCtx, cancelWrite := context.WithTimeout(recordCtx, workerRecoveryLookupTimeout)
+			d.recordLoginRefusal(writeCtx, *src, "recovery")
+			cancelWrite()
+		}
+
+		return fmt.Errorf("Failed to connect to source: %w", err)
+	}
+
+	defer disconnectSource(ctx, s, "worker source recovery")
+	return run(ctx, s)
+}
+
+// sourcePowerState logs in to the source of the final power check and reads the power state of the VM; it logs out
+// before it returns.
+func (d *Daemon) sourcePowerState(ctx context.Context, src migration.Source, instUUID uuid.UUID, refused *[]loginKey) (bool, error) {
+	powerKey := powerLoginKeyOf(src)
+	gen, until := d.powerLogins.admit(powerKey)
+	if !until.IsZero() {
+		return false, incusAPI.StatusErrorf(http.StatusServiceUnavailable, "Final power check deferred: the outcome of the last VMware login to source %q is unknown; the next login is allowed after %s", src.Name, until.UTC().Format(time.RFC3339))
+	}
+
+	s, err := source.NewVMSource(src.ToAPI())
+	if err != nil {
+		return false, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, s.Timeout())
+	defer cancel()
+	err = d.checkLogin(ctx, src)
+	if err != nil {
+		return false, fmt.Errorf("Cannot check the power state of the source VM: %w", err)
+	}
+
+	err = s.Connect(ctx)
+	if err != nil {
+		d.powerLogins.observe(powerKey, gen, instUUID, err)
+		if source.LoginRefused(err) {
+			key, fresh := d.publishLoginRefusal(src)
+			if fresh {
+				*refused = append(*refused, key)
+			}
+		}
+
+		return false, err
+	}
+
+	defer disconnectSource(ctx, s, "the final power state check")
+	d.powerLogins.observe(powerKey, gen, instUUID, nil)
+
+	return s.IsRunning(ctx, instUUID)
 }

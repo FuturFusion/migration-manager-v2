@@ -14,13 +14,9 @@ type TargetService interface {
 	GetAll(ctx context.Context) (Targets, error)
 	GetAllNames(ctx context.Context) ([]string, error)
 	GetByName(ctx context.Context, name string) (*Target, error)
+	PrepareUpdate(ctx context.Context, target *Target) error
 	Update(ctx context.Context, name string, target *Target) error
 	DeleteByName(ctx context.Context, name string) error
-
-	InitImportCache(initial map[string]int) error
-	GetCachedImports(targetName string) int
-	RecordActiveImport(targetName string)
-	RemoveActiveImport(targetName string)
 
 	InitCreateCache(initial map[string]int) error
 	GetCachedCreations(targetName string) int
@@ -48,6 +44,7 @@ type TargetRepo interface {
 
 type TargetEndpoint interface {
 	Connect(ctx context.Context) error
+	Disconnect(ctx context.Context) error
 	DoBasicConnectivityCheck() (api.ExternalConnectivityStatus, *x509.Certificate)
 	IsWaitingForOIDCTokens() bool
 }

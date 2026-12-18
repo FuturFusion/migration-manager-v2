@@ -8,6 +8,9 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 )
 
+// WorkerUsername is the username of a request that a migration worker authenticated with its secret token.
+const WorkerUsername = "migration-manager-worker"
+
 // TLS represents a TLS authorizer.
 type TLS struct {
 	commonAuthorizer
@@ -38,15 +41,24 @@ func (t *TLS) CheckPermission(ctx context.Context, r *http.Request, object Objec
 	}
 
 	if details.Protocol != api.AuthenticationMethodTLS {
+		// The TLS authorizer only knows unix and TLS clients. Every other authentication method (OIDC) needs an
+		// authorization driver that decides per user, so it is refused here.
 		t.logger.Warn("Authentication protocol is not compatible with authorization driver", "protocol", details.Protocol)
-		// Return nil. If the server has been configured with an authentication method but no associated authorization driver,
-		// the default is to give these authenticated users admin privileges.
-		return nil
+		if details.Protocol == api.AuthenticationMethodOIDC {
+			return api.StatusErrorf(http.StatusForbidden, "OIDC users need the OpenFGA authorization driver; configure OpenFGA")
+		}
+
+		return api.StatusErrorf(http.StatusForbidden, "Authentication protocol %q is not supported by the TLS authorization driver", details.Protocol)
 	}
 
-	if details.Username == "migration-manager-worker" {
-		// If the request is from migration-manager-worker, then it was authenticated by secret token and can be let through.
-		return nil
+	if details.Username == WorkerUsername {
+		// The migration worker was authenticated by the secret token of its queue entry. Its routes need only view and
+		// edit; it never creates or deletes anything.
+		if entitlement == EntitlementCanView || entitlement == EntitlementCanEdit {
+			return nil
+		}
+
+		return api.StatusErrorf(http.StatusForbidden, "The migration worker does not have entitlement %q", entitlement)
 	}
 
 	for _, fingerprint := range t.metricsCertificateFingerprints {

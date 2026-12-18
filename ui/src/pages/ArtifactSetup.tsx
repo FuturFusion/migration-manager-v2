@@ -52,32 +52,42 @@ const ArtifactSetup = () => {
   };
 
   const onSubmit = async (values: ArtifactSetupFormValues) => {
-    const results = await Promise.all([
-      performArtifactCreation(
-        {
-          type: "sdk",
-          source_type: SourceType.VMware,
-          files: [],
-          description: "",
-          os: "",
-          architectures: [],
-          versions: [],
-        },
-        values.vmwareSDK,
-      ),
-      performArtifactCreation(
-        {
-          type: "driver",
-          source_type: "",
-          files: [],
-          description: "",
-          os: OSType.Windows,
-          architectures: ["x86_64"],
-          versions: [],
-        },
-        values.virtio,
-      ),
-    ]);
+    const uploads: Promise<boolean>[] = [];
+    if (values.vmwareSDK) {
+      uploads.push(
+        performArtifactCreation(
+          {
+            type: "sdk",
+            source_type: SourceType.VMware,
+            files: [],
+            description: "",
+            os: "",
+            architectures: [],
+            versions: [],
+          },
+          values.vmwareSDK,
+        ),
+      );
+    }
+
+    if (values.virtio) {
+      uploads.push(
+        performArtifactCreation(
+          {
+            type: "driver",
+            source_type: "",
+            files: [],
+            description: "",
+            os: OSType.Windows,
+            architectures: ["x86_64"],
+            versions: [],
+          },
+          values.virtio,
+        ),
+      );
+    }
+
+    const results = await Promise.all(uploads);
 
     const allOk = results.every((r) => r === true);
     if (allOk) {

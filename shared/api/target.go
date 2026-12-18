@@ -31,6 +31,8 @@ type TargetPut struct {
 	Name string `json:"name" yaml:"name"`
 
 	// Properties contains target type specific properties
+	// For Incus, capacity_check is a string. Omit it or use "" or "enforce" to check memory at creation. Only "off" disables the check.
+	// host_memory_reserve is a nonnegative int64 byte count. Zero or omission keeps the larger of 2 GiB and 10% of each member's memory. A value can only raise this reserve.
 	Properties json.RawMessage `json:"properties" yaml:"properties"`
 }
 
@@ -66,6 +68,20 @@ type IncusProperties struct {
 	// Maximum number of concurrent instance creations that can occur
 	// Example: 10
 	CreateLimit int `json:"create_limit,omitempty" yaml:"create_limit,omitempty"`
+
+	// Number of spare migration workers that can be created before an import place is free, for each limit that holds imports. 0 creates no spare worker.
+	// Example: 0
+	WorkerLookahead int `json:"worker_lookahead,omitempty" yaml:"worker_lookahead,omitempty"`
+
+	// Memory check of the worker creation: "enforce" or "off". Empty enforces. With "off" a worker is created with no
+	// check of the memory of the target.
+	// Example: enforce
+	CapacityCheck string `json:"capacity_check,omitempty" yaml:"capacity_check,omitempty"`
+
+	// Memory in bytes that the memory check keeps free on each cluster member. 0 uses the automatic reserve: 2 GiB or
+	// 10 % of the memory of the member, the larger one. A value below the automatic reserve has no effect.
+	// Example: 17179869184
+	HostMemoryReserve int64 `json:"host_memory_reserve,omitempty" yaml:"host_memory_reserve,omitempty"`
 
 	// Timeout for establishing connections to the target.
 	// Example: 5m

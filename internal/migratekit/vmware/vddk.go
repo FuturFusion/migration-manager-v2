@@ -1,6 +1,7 @@
 package vmware
 
 import (
+	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"errors"
@@ -10,7 +11,9 @@ import (
 	"strings"
 )
 
-func GetEndpointThumbprint(url *url.URL) (string, error) {
+// GetEndpointThumbprint returns the SHA-1 thumbprint of the endpoint's TLS certificate. The context limits the
+// connection and the TLS handshake.
+func GetEndpointThumbprint(ctx context.Context, url *url.URL) (string, error) {
 	config := tls.Config{
 		InsecureSkipVerify: true,
 	}
@@ -20,13 +23,16 @@ func GetEndpointThumbprint(url *url.URL) (string, error) {
 		port = "443"
 	}
 
-	conn, err := tls.Dial("tcp", net.JoinHostPort(url.Hostname(), port), &config)
+	dialer := tls.Dialer{Config: &config}
+	netConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(url.Hostname(), port))
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
 
-	if len(conn.ConnectionState().PeerCertificates) == 0 {
+	defer netConn.Close()
+
+	conn, ok := netConn.(*tls.Conn)
+	if !ok || len(conn.ConnectionState().PeerCertificates) == 0 {
 		return "", errors.New("no certificates found")
 	}
 

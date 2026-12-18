@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -50,15 +51,10 @@ func (c *cmdWorker) Run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Unable to find Incus socket")
 	}
 
-	client := internalUtil.UnixHTTPClient("/dev/incus/sock")
-	w, err := worker.NewWorker(cmd.Context(), client, c.global.flagLogFile)
-	if err != nil {
-		return err
-	}
-
 	chIgnore := make(chan os.Signal, 1)
 	signal.Notify(chIgnore, unix.SIGHUP)
 
+	// A shutdown signal also ends the start-up check of the worker.
 	rootCtx, stop := signal.NotifyContext(context.Background(),
 		unix.SIGPWR,
 		unix.SIGINT,
@@ -67,30 +63,41 @@ func (c *cmdWorker) Run(cmd *cobra.Command, args []string) error {
 	)
 	defer stop()
 
+	client := internalUtil.UnixHTTPClient("/dev/incus/sock")
+	w, err := worker.NewWorker(rootCtx, client, c.global.flagLogFile)
+	if err != nil {
+		return err
+	}
+
 	ctx, shutdown := context.WithCancel(rootCtx)
 	defer shutdown()
 	stopLogs := w.StartLogForwarding(ctx)
 	defer stopLogs()
 
+	return runWorker(rootCtx, shutdown, func() { w.Run(ctx) }, w.Interrupted)
+}
+
+// runWorker runs the worker until it ends or rootCtx is cancelled, and then waits for it. It returns an error when the
+// shutdown interrupted an import, so that the process exits with code 1 and systemd starts it again.
+func runWorker(rootCtx context.Context, shutdown context.CancelFunc, run func(), interrupted func() bool) error {
 	shutdownCompleted := make(chan struct{})
 	go func() {
 		defer close(shutdownCompleted)
-		w.Run(ctx)
+		run()
 	}()
 
-	for {
-		select {
-		case <-rootCtx.Done():
-			slog.Info("Shutting down")
-			if ctx.Err() != nil {
-				slog.Warn("Ignoring signal, shutdown already in progress")
-				continue
-			}
-
-			shutdown()
-
-		case <-shutdownCompleted:
-			return nil
-		}
+	// Handle the shutdown signal once, then only wait for the worker to finish.
+	select {
+	case <-rootCtx.Done():
+		slog.Info("Shutting down")
+		shutdown()
+		<-shutdownCompleted
+	case <-shutdownCompleted:
 	}
+
+	if interrupted() {
+		return errors.New("The worker was stopped during an import")
+	}
+
+	return nil
 }

@@ -49,6 +49,9 @@ var _ migration.QueueRepo = &QueueRepoMock{}
 //			GetByInstanceUUIDFunc: func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, error) {
 //				panic("mock out the GetByInstanceUUID method")
 //			},
+//			MarkHeartbeatCapableFunc: func(ctx context.Context, queueID int64) error {
+//				panic("mock out the MarkHeartbeatCapable method")
+//			},
 //			UpdateFunc: func(ctx context.Context, entry migration.QueueEntry) error {
 //				panic("mock out the Update method")
 //			},
@@ -85,6 +88,9 @@ type QueueRepoMock struct {
 
 	// GetByInstanceUUIDFunc mocks the GetByInstanceUUID method.
 	GetByInstanceUUIDFunc func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, error)
+
+	// MarkHeartbeatCapableFunc mocks the MarkHeartbeatCapable method.
+	MarkHeartbeatCapableFunc func(ctx context.Context, queueID int64) error
 
 	// UpdateFunc mocks the Update method.
 	UpdateFunc func(ctx context.Context, entry migration.QueueEntry) error
@@ -156,6 +162,13 @@ type QueueRepoMock struct {
 			// ID is the id argument value.
 			ID uuid.UUID
 		}
+		// MarkHeartbeatCapable holds details about calls to the MarkHeartbeatCapable method.
+		MarkHeartbeatCapable []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// QueueID is the queueID argument value.
+			QueueID int64
+		}
 		// Update holds details about calls to the Update method.
 		Update []struct {
 			// Ctx is the ctx argument value.
@@ -173,6 +186,7 @@ type QueueRepoMock struct {
 	lockGetAllByState         sync.RWMutex
 	lockGetAllNeedingImport   sync.RWMutex
 	lockGetByInstanceUUID     sync.RWMutex
+	lockMarkHeartbeatCapable  sync.RWMutex
 	lockUpdate                sync.RWMutex
 }
 
@@ -501,6 +515,42 @@ func (mock *QueueRepoMock) GetByInstanceUUIDCalls() []struct {
 	mock.lockGetByInstanceUUID.RLock()
 	calls = mock.calls.GetByInstanceUUID
 	mock.lockGetByInstanceUUID.RUnlock()
+	return calls
+}
+
+// MarkHeartbeatCapable calls MarkHeartbeatCapableFunc.
+func (mock *QueueRepoMock) MarkHeartbeatCapable(ctx context.Context, queueID int64) error {
+	if mock.MarkHeartbeatCapableFunc == nil {
+		panic("QueueRepoMock.MarkHeartbeatCapableFunc: method is nil but QueueRepo.MarkHeartbeatCapable was just called")
+	}
+	callInfo := struct {
+		Ctx     context.Context
+		QueueID int64
+	}{
+		Ctx:     ctx,
+		QueueID: queueID,
+	}
+	mock.lockMarkHeartbeatCapable.Lock()
+	mock.calls.MarkHeartbeatCapable = append(mock.calls.MarkHeartbeatCapable, callInfo)
+	mock.lockMarkHeartbeatCapable.Unlock()
+	return mock.MarkHeartbeatCapableFunc(ctx, queueID)
+}
+
+// MarkHeartbeatCapableCalls gets all the calls that were made to MarkHeartbeatCapable.
+// Check the length with:
+//
+//	len(mockedQueueRepo.MarkHeartbeatCapableCalls())
+func (mock *QueueRepoMock) MarkHeartbeatCapableCalls() []struct {
+	Ctx     context.Context
+	QueueID int64
+} {
+	var calls []struct {
+		Ctx     context.Context
+		QueueID int64
+	}
+	mock.lockMarkHeartbeatCapable.RLock()
+	calls = mock.calls.MarkHeartbeatCapable
+	mock.lockMarkHeartbeatCapable.RUnlock()
 	return calls
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/FuturFusion/migration-manager/internal/migratekit/nbdkit"
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
@@ -49,33 +50,41 @@ type Source interface {
 	// Returns an array of all VMs available from the source, encoded as Instances.
 	//
 	// Returns an error if there is a problem fetching VMs or their properties.
+	// Without a sourceSpecificIDs filter, VMs that the source lists but that cannot be imported give an
+	// *IncompleteInventoryError, returned together with the instances, networks and warnings that were imported.
 	GetAllVMs(ctx context.Context, sourceSpecificIDs ...string) (migration.Instances, migration.Networks, migration.Warnings, error)
 
-	// Deletes a given snapshot, if it exists, from the specified VM.
+	// Deletes a given snapshot, if it exists, from the VM with the instance UUID.
 	//
-	// Returns an error if there is a problem deleting the snapshot.
-	DeleteVMSnapshot(ctx context.Context, vmName string, snapshotName string) error
+	// Returns an error if there is a problem deleting the snapshot, or if no VM or more than one VM has the instance UUID.
+	DeleteVMSnapshot(ctx context.Context, instUUID uuid.UUID, snapshotName string) error
 
-	// Initiates a disk import cycle from the source to the locally running VM.
+	// Initiates a disk import cycle from the VM with the instance UUID to the locally running VM.
 	//
 	// Important: This should only be called from the migration manager worker, as it will attempt to
 	// directly write to raw disk devices, overwriting any data that might already be present.
 	//
-	// Returns an error if there is a problem importing the disk(s).
-	ImportDisks(ctx context.Context, vmName string, sdkPath string, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error
+	// Returns an error if there is a problem importing the disk(s), or if no VM or more than one VM has the instance UUID.
+	ImportDisks(ctx context.Context, instUUID uuid.UUID, library nbdkit.DiskLibrary, disks []api.InstancePropertiesDisk, statusCallback func(string, bool)) error
 
-	// IsRunning returns whether the VM is running.
-	IsRunning(ctx context.Context, vmName string) (bool, error)
-
-	// Powers off a VM.
+	// GetVMHosts returns the host that each of the given VMs runs on, keyed by the source specific ID of the VM.
+	// VMs that no longer exist or have no host are left out.
 	//
-	// Returns an error if there was a problem shutting down the VM.
-	PowerOffVM(ctx context.Context, vmName string) error
+	// Returns an error if there is a problem reading the hosts from the source.
+	GetVMHosts(ctx context.Context, sourceSpecificIDs []string) (map[string]string, error)
 
-	// Powers on a VM.
+	// IsRunning returns whether the VM with the instance UUID is running.
+	IsRunning(ctx context.Context, instUUID uuid.UUID) (bool, error)
+
+	// Powers off the VM with the instance UUID.
 	//
-	// Returns an error if there was a problem starting the VM.
-	PowerOnVM(ctx context.Context, vmName string) error
+	// Returns an error if there was a problem shutting down the VM, or if no VM or more than one VM has the instance UUID.
+	PowerOffVM(ctx context.Context, instUUID uuid.UUID) error
+
+	// Powers on the VM with the instance UUID.
+	//
+	// Returns an error if there was a problem starting the VM, or if no VM or more than one VM has the instance UUID.
+	PowerOnVM(ctx context.Context, instUUID uuid.UUID) error
 
 	// Dump source data.
 	Dump(ctx context.Context) error

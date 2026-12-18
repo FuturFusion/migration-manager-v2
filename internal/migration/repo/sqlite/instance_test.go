@@ -45,6 +45,7 @@ var (
 		Properties: []byte(`{"endpoint": "https://localhost:6443", "connection_timeout": "10m"}`),
 		EndpointFunc: func(t api.Target) (migration.TargetEndpoint, error) {
 			return &endpointMock.TargetEndpointMock{
+				DisconnectFunc: func(context.Context) error { return nil },
 				ConnectFunc: func(ctx context.Context) error {
 					return nil
 				},
@@ -245,7 +246,7 @@ func TestInstanceDatabaseActions(t *testing.T) {
 	windowSvc := migration.NewWindowService(sqlite.NewMigrationWindow(tx))
 
 	queue := sqlite.NewQueue(tx)
-	queueSvc := migration.NewQueueService(queue, batchSvc, instanceSvc, sourceSvc, targetSvc, windowSvc)
+	queueSvc := migration.NewQueueService(queue, sqlite.NewQueueCursors(tx), batchSvc, instanceSvc, sourceSvc, targetSvc, windowSvc)
 
 	// Cannot add an instance with an invalid source.
 	_, err = instance.Create(ctx, instanceA)
@@ -330,23 +331,42 @@ func TestInstanceDatabaseActions(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create a queue entry record.
-	qA, err = queueSvc.CreateEntry(ctx, qA)
+	initial := qA
+	initial.BackgroundPasses = 2
+	initial.LastPassChangedBytes = sql.NullInt64{Int64: 2147483648, Valid: true}
+	qA, err := queueSvc.CreateEntry(ctx, initial)
 	require.NoError(t, err)
 
 	// Ensure the database record matches.
 	q, err := queueSvc.GetByInstanceUUID(ctx, instanceAUUID)
 	require.NoError(t, err)
+	require.Equal(t, 2, q.BackgroundPasses)
+	require.Equal(t, sql.NullInt64{Int64: 2147483648, Valid: true}, q.LastPassChangedBytes)
 	require.Equal(t, qA, *q)
 
 	// Change its window.
 	qA.MigrationWindowName = sql.NullString{Valid: true, String: "window2"}
+	qA.BackgroundPasses = 3
+	qA.LastPassChangedBytes = sql.NullInt64{Int64: 0, Valid: true}
 	err = queueSvc.Update(ctx, &qA)
 	require.NoError(t, err)
 
 	// Ensure the database record matches.
 	q, err = queueSvc.GetByInstanceUUID(ctx, instanceAUUID)
 	require.NoError(t, err)
+	require.Equal(t, 3, q.BackgroundPasses)
+	require.Equal(t, sql.NullInt64{Int64: 0, Valid: true}, q.LastPassChangedBytes)
 	require.Equal(t, qA, *q)
+
+	qA.BackgroundPasses = 0
+	qA.LastPassChangedBytes = sql.NullInt64{}
+	err = queueSvc.Update(ctx, &qA)
+	require.NoError(t, err)
+
+	q, err = queueSvc.GetByInstanceUUID(ctx, instanceAUUID)
+	require.NoError(t, err)
+	require.Zero(t, q.BackgroundPasses)
+	require.Equal(t, sql.NullInt64{}, q.LastPassChangedBytes)
 
 	err = windowSvc.DeleteByNameAndBatch(ctx, queueSvc, "window2", testBatch.Name)
 	require.Error(t, err)

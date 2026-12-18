@@ -23,7 +23,7 @@ type ArtifactService interface {
 	DeleteFile(id uuid.UUID, fileName string) error
 	GetFiles(id uuid.UUID) ([]string, error)
 	FileDirectory(id uuid.UUID) string
-	HasRequiredArtifactsForInstance(artifacts Artifacts, inst Instance) error
+	HasRequiredArtifactsForInstance(artifacts Artifacts, inst Instance, diskLibrary api.DiskLibrary) error
 }
 
 //go:generate go run github.com/matryer/moq -fmt goimports -pkg mock -out repo/mock/artifact_repo_mock_gen.go -rm . ArtifactRepo

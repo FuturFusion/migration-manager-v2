@@ -5,6 +5,7 @@ export interface InstanceRestrictionOverride {
   allow_unknown_os: bool;
   allow_no_ipv4: bool;
   allow_no_background_import: bool;
+  allow_existing_snapshots: bool;
 }
 
 export interface BatchConfig {
@@ -15,6 +16,10 @@ export interface BatchConfig {
   instance_restriction_overrides: InstanceRestrictionOverride;
   background_sync_interval: string;
   final_background_sync_limit: string;
+  allow_full_copy_at_finalize?: boolean;
+  precutover_topup?: "" | "off" | "bounded";
+  precutover_topup_max_passes?: number;
+  precutover_topup_converged_bytes?: number;
 }
 
 export interface BatchPlacement {

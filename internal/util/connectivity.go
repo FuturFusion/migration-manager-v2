@@ -35,6 +35,7 @@ func DoBasicConnectivityCheck(endpoint string, trustedCertFingerprint string, ca
 		if connStatus == api.EXTERNALCONNECTIVITYSTATUS_TLS_ERROR {
 			// Disable TLS certificate verification so we can inspect the server's cert.
 			client := &http.Client{
+				Timeout: 3 * time.Second, // As the first client: the caller can hold a request open meanwhile.
 				Transport: &http.Transport{
 					TLSClientConfig: &tls.Config{
 						InsecureSkipVerify: true,

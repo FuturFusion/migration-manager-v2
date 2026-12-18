@@ -13,33 +13,48 @@ import (
 	"github.com/google/uuid"
 )
 
+// exprPathBase is the path_base function of include expressions: the last element of a path.
+func exprPathBase(params ...any) (any, error) {
+	if len(params) != 1 {
+		return nil, fmt.Errorf("invalid number of arguments, expected 1, got: %d", len(params))
+	}
+
+	path, ok := params[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid argument type, expected string, got: %T", params[0])
+	}
+
+	return filepath.Base(path), nil
+}
+
+// exprPathDir is the path_dir function of include expressions: all but the last element of a path.
+func exprPathDir(params ...any) (any, error) {
+	if len(params) != 1 {
+		return nil, fmt.Errorf("invalid number of arguments, expected 1, got: %d", len(params))
+	}
+
+	path, ok := params[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid argument type, expected string, got: %T", params[0])
+	}
+
+	return filepath.Dir(path), nil
+}
+
 // Common functions for parsing paths with expr-lang.
 var pathFunctions = []expr.Option{
-	expr.Function("path_base", func(params ...any) (any, error) {
-		if len(params) != 1 {
-			return nil, fmt.Errorf("invalid number of arguments, expected 1, got: %d", len(params))
-		}
+	expr.Function("path_base", exprPathBase),
+	expr.Function("path_dir", exprPathDir),
+}
 
-		path, ok := params[0].(string)
-		if !ok {
-			return nil, fmt.Errorf("invalid argument type, expected string, got: %T", params[0])
-		}
-
-		return filepath.Base(path), nil
-	}),
-
-	expr.Function("path_dir", func(params ...any) (any, error) {
-		if len(params) != 1 {
-			return nil, fmt.Errorf("invalid number of arguments, expected 1, got: %d", len(params))
-		}
-
-		path, ok := params[0].(string)
-		if !ok {
-			return nil, fmt.Errorf("invalid argument type, expected string, got: %T", params[0])
-		}
-
-		return filepath.Dir(path), nil
-	}),
+// includeValidationOptions are the extra compile options of an include expression in batch validation: the result
+// must be a boolean, and the path functions are declared with their string types, so that a bare path call and a
+// path call with a wrong argument are refused. They replace the untyped path functions by name, so they must come
+// after pathFunctions. Matching at run time does not use them.
+var includeValidationOptions = []expr.Option{
+	expr.AsBool(),
+	expr.Function("path_base", exprPathBase, new(func(string) string)),
+	expr.Function("path_dir", exprPathDir, new(func(string) string)),
 }
 
 // matchLocationAlias converts an expression to `location matches 'expression'` if the expression does not compile on its own.

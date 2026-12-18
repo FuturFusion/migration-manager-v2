@@ -124,6 +124,20 @@ func (s *InternalNSXSource) Connect(ctx context.Context) error {
 	return nil
 }
 
+// Close releases the client's idle connections. It is safe on a nil source, before Connect,
+// after a failed Connect and on repeated calls.
+func (s *InternalNSXSource) Close() {
+	if s == nil {
+		return
+	}
+
+	if s.c != nil {
+		s.c.CloseIdleConnections()
+	}
+
+	s.isConnected = false
+}
+
 func (s *InternalNSXSource) FetchSourceData(ctx context.Context) error {
 	if !s.isConnected {
 		return fmt.Errorf("Already connected to endpoint %q", s.Endpoint)

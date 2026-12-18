@@ -2,6 +2,8 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 
 	"github.com/google/uuid"
 
@@ -25,7 +27,21 @@ func NewQueue(db repo.DBTX) *queue {
 }
 
 func (q queue) Create(ctx context.Context, queue migration.QueueEntry) (int64, error) {
-	return entities.CreateQueueEntry(ctx, transaction.GetDBTX(ctx, q.db), queue)
+	if !queue.MigrationWindowName.Valid {
+		return entities.CreateQueueEntry(ctx, transaction.GetDBTX(ctx, q.db), queue)
+	}
+
+	var id int64
+	err := transaction.ForceTx(ctx, transaction.GetDBTX(ctx, q.db), func(ctx context.Context, tx transaction.TX) error {
+		var err error
+		id, err = writeQueueEntry(ctx, tx, queue, true)
+		return err
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return id, nil
 }
 
 func (q queue) GetAll(ctx context.Context) (migration.QueueEntries, error) {
@@ -64,8 +80,72 @@ func (q queue) GetByInstanceUUID(ctx context.Context, id uuid.UUID) (*migration.
 
 func (q queue) Update(ctx context.Context, entry migration.QueueEntry) error {
 	return transaction.ForceTx(ctx, transaction.GetDBTX(ctx, q.db), func(ctx context.Context, tx transaction.TX) error {
-		return entities.UpdateQueueEntry(ctx, tx, entry.InstanceUUID, entry)
+		_, err := writeQueueEntry(ctx, tx, entry, false)
+		return err
 	})
+}
+
+func writeQueueEntry(ctx context.Context, tx transaction.TX, entry migration.QueueEntry, create bool) (int64, error) {
+	// The generated lookup cannot distinguish windows with the same name in different batches.
+	window := entry.MigrationWindowName
+	if window.Valid {
+		entry.MigrationWindowName = sql.NullString{}
+	}
+
+	var id int64
+	var err error
+	if create {
+		id, err = entities.CreateQueueEntry(ctx, tx, entry)
+	} else {
+		err = entities.UpdateQueueEntry(ctx, tx, entry.InstanceUUID, entry)
+	}
+
+	if err != nil {
+		return -1, err
+	}
+
+	if !window.Valid {
+		return id, nil
+	}
+
+	// Resolve the name against the batch just written, including when an update moves the entry.
+	const assign = `
+UPDATE queue
+SET migration_window_id = (
+    SELECT migration_windows.id
+    FROM migration_windows
+    WHERE migration_windows.name = ?
+      AND migration_windows.batch_id = queue.batch_id
+)
+`
+	var result sql.Result
+	if create {
+		result, err = tx.ExecContext(ctx, assign+"WHERE id = ?", window.String, id)
+	} else {
+		result, err = tx.ExecContext(ctx, assign+`WHERE instance_id = (
+    SELECT instances.id FROM instances WHERE instances.uuid = ?
+)`, window.String, entry.InstanceUUID)
+	}
+
+	if err != nil {
+		return -1, fmt.Errorf("Failed to assign migration window %q to instance %q: %w", window.String, entry.InstanceUUID, err)
+	}
+
+	n, err := result.RowsAffected()
+	if err != nil {
+		return -1, fmt.Errorf("Failed to fetch affected rows for migration window assignment: %w", err)
+	}
+
+	if n != 1 {
+		return -1, fmt.Errorf("Migration window assignment updated %d queue rows instead of 1", n)
+	}
+
+	return id, nil
+}
+
+func (q queue) MarkHeartbeatCapable(ctx context.Context, queueID int64) error {
+	tx := transaction.GetDBTX(ctx, q.db)
+	return updateCursorQueue(ctx, tx, "UPDATE queue SET heartbeat_capable = 1 WHERE id = ?", queueID)
 }
 
 func (q queue) DeleteByUUID(ctx context.Context, id uuid.UUID) error {

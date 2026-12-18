@@ -1,40 +1,74 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 
 	"github.com/lxc/incus/v7/shared/subprocess"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
-func DetermineFortigateVersion() (string, error) {
-	// Determine the root partition.
-	_, rootPartition, rootPartitionType, rootMountOpts, err := determineRootPartition(looksLikeFortigateRootPartition)
+func DetermineFortigateVersion(ctx context.Context, scope PostImportScope) (version string, err error) {
+	_, err = scope.check()
 	if err != nil {
 		return "", err
 	}
 
-	// Activate VG prior to mounting, if needed.
+	// Remove leftovers of an interrupted run, as the other post-import steps do before their discovery.
+	err = cleanupClones(ctx)
+	if err != nil {
+		return "", fmt.Errorf("Failed to attempt cleanup of stale clone state: %w", err)
+	}
+
+	defer finishCloneCleanup(ctx, &err)
+
+	// Determine the root partition.
+	_, rootPartition, rootPartitionType, rootMountOpts, err := determineRootPartition(ctx, looksLikeFortigateRootPartition, scope, false)
+	if err != nil {
+		return "", err
+	}
+
+	// Activate the admitted volume group of the root prior to mounting, if needed. This only reads, so it is activated
+	// read-only in a preview.
 	if rootPartitionType == PARTITION_TYPE_LVM {
-		err := ActivateVG()
+		var names []string
+		names, _, err = admittedRoot(ctx, scope, rootPartition, rootPartitionType)
 		if err != nil {
 			return "", err
 		}
 
-		defer func() { _ = DeactivateVG() }()
+		defer finishVG(ctx, &err, names)
+
+		err = activateDiscoveryVGs(ctx, names, scope)
+		if err != nil {
+			return "", err
+		}
 	}
 
-	// Mount the migrated root partition.
-	err = DoMount(rootPartition, chrootMountPath, rootMountOpts)
+	// Before the teardown, check that nothing writable reached an imported disk during the preview.
+	defer scope.finish(&err)
+
+	// Mount the migrated root partition read-only through a discovery overlay: this only reads the version.
+	closeMount, ok, err := mountDiscovery(ctx, rootPartition, rootMountOpts)
 	if err != nil {
 		return "", err
 	}
 
-	defer func() { _ = DoUnmount(chrootMountPath) }()
+	if !ok {
+		return "", fmt.Errorf("Failed to mount root partition %q", rootPartition)
+	}
+
+	defer func() {
+		closeErr := closeMount()
+		if closeErr != nil {
+			version, err = "", errors.Join(err, closeErr)
+		}
+	}()
 
 	scriptName := "fortigate-determine-version.sh"
 	script, err := embeddedScripts.ReadFile(filepath.Join("scripts/", scriptName))
@@ -49,7 +83,7 @@ func DetermineFortigateVersion() (string, error) {
 	}
 
 	args := []string{filepath.Join("/tmp", scriptName)}
-	version, err := subprocess.RunCommand("/bin/sh", args...)
+	version, _, err = runCommand(ctx, storageTimeout, nil, nil, "/bin/sh", args...)
 	if err != nil {
 		return "", err
 	}
@@ -57,15 +91,29 @@ func DetermineFortigateVersion() (string, error) {
 	return version, nil
 }
 
-func ReplaceFortigateBoot(kvmFile string, dryRun bool) error {
-	err := cleanupClones()
+func ReplaceFortigateBoot(ctx context.Context, kvmFile string, scope PostImportScope) (err error) {
+	dryRun, err := scope.check()
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = cleanupClones() }()
+	err = cleanupClones(ctx)
+	if err != nil {
+		return err
+	}
 
-	rootParent, rootPartition, rootPartitionType, rootMountOpts, err := determineRootPartition(looksLikeFortigateRootPartition)
+	var mappings map[string]map[string]string
+	defer finishCloneCleanup(ctx, &err)
+
+	// Before the teardown, check that nothing writable reached an imported disk during the preview.
+	defer scope.finish(&err)
+
+	rootParent, rootPartition, rootPartitionType, rootMountOpts, err := determineRootPartition(ctx, looksLikeFortigateRootPartition, scope, false)
+	if err != nil {
+		return err
+	}
+
+	rootVGs, rootPVs, err := admittedRoot(ctx, scope, rootPartition, rootPartitionType)
 	if err != nil {
 		return err
 	}
@@ -76,28 +124,37 @@ func ReplaceFortigateBoot(kvmFile string, dryRun bool) error {
 		Type:    rootPartitionType,
 		Options: rootMountOpts,
 		Root:    true,
+		PVs:     rootPVs,
 	}}
 
 	if dryRun {
-		mappings, err := setupDiskClone(plan)
+		mappings, err = setupDiskClone(ctx, plan)
 		if err != nil {
 			return err
 		}
 
-		defer func() { _ = DeactivateVG() }()
-
 		for vgName, sourceToClone := range mappings {
 			if vgName != "" {
-				vgFilter := []string{}
-				// Create a filter to avoid lvm duplication errors.
-				for src, clone := range sourceToClone {
-					parts := strings.Split(src, "/")
-					vgFilter = append(vgFilter, fmt.Sprintf("'a|%s|', 'r|%s|', 'r|/dev/mapper/clone_%s|'", clone, src, parts[len(parts)-1]))
+				// Only the clone devices may provide the volume group, never the imported disks.
+				clones := []string{}
+				for _, clone := range sourceToClone {
+					clones = append(clones, clone)
 				}
 
-				filter := "devices { filter = [ " + strings.Join(vgFilter, ", ") + " ] }"
+				slices.Sort(clones)
+				var filter string
+				filter, err = cloneFilter(clones)
+				if err != nil {
+					return err
+				}
+
 				slog.Info("Activating volume groups with filter", slog.String("config", filter), slog.String("vg_name", vgName))
-				err := ActivateVG(filter, vgName)
+				err = ActivateVG(ctx, filter, vgName)
+				if err != nil {
+					return errors.Join(err, scope.verifyHolders())
+				}
+
+				err = scope.verifyHolders()
 				if err != nil {
 					return err
 				}
@@ -110,7 +167,8 @@ func ReplaceFortigateBoot(kvmFile string, dryRun bool) error {
 				}
 
 				if partType == PARTITION_TYPE_PLAIN && src == rootParent {
-					clonePartition, err := getMatchingPartition(rootPartition, clone)
+					var clonePartition string
+					clonePartition, err = getMatchingPartition(ctx, rootPartition, clone)
 					if err != nil {
 						return err
 					}
@@ -119,27 +177,27 @@ func ReplaceFortigateBoot(kvmFile string, dryRun bool) error {
 				}
 
 				// After activating the VG, ensure the mapping is to a loop device if performing dry-run.
-				err := ensureMountIsLoop(clone, partType)
+				err = verifyCloneBacked(ctx, clone)
 				if err != nil {
 					return err
 				}
 			}
 		}
 
-		err = ensureMountIsLoop(rootPartition, rootPartitionType)
+		err = verifyCloneBacked(ctx, rootPartition)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Activate VG prior to mounting, if needed.
+	// Activate the admitted volume group of the root prior to mounting, if needed.
 	if !dryRun && rootPartitionType == PARTITION_TYPE_LVM {
-		err := ActivateVG()
+		defer finishVG(ctx, &err, rootVGs)
+
+		err = activateNamedVGs(ctx, rootVGs)
 		if err != nil {
 			return err
 		}
-
-		defer func() { _ = DeactivateVG() }()
 	}
 
 	scriptName := "fortigate-replace-boot.sh"
@@ -157,22 +215,28 @@ func ReplaceFortigateBoot(kvmFile string, dryRun bool) error {
 	args := make([]string, 0, len(rootMountOpts)+3)
 	args = append(args, filepath.Join("/tmp", scriptName), kvmFile, rootPartition)
 	args = append(args, rootMountOpts...)
-	_, err = subprocess.RunCommand("/bin/sh", args...)
+	return runFortigateReplacement(ctx, args, subprocess.RunCommand)
+}
+
+// Until replacement can restore the boot disk, interruption is safe only before it starts.
+func runFortigateReplacement(ctx context.Context, args []string, run func(string, ...string) (string, error)) error {
+	err := ctx.Err()
 	if err != nil {
 		return err
 	}
 
-	return nil
+	_, err = run("/bin/sh", args...)
+	return err
 }
 
-func looksLikeFortigateRootPartition(partition string, opts []string) bool {
-	// Mount the potential root partition.
-	err := DoMount(partition, chrootMountPath, opts)
-	if err != nil {
-		return false
+func looksLikeFortigateRootPartition(ctx context.Context, partition string, opts []string) (bool, error) {
+	// Mount the potential root partition through a discovery overlay: the imported device is never written.
+	closeMount, ok, err := mountDiscovery(ctx, partition, opts)
+	if err != nil || !ok {
+		return false, err
 	}
 
-	defer func() { _ = DoUnmount(chrootMountPath) }()
+	isRoot := util.PathExists(filepath.Join(chrootMountPath, "rootfs.gz"))
 
-	return util.PathExists(filepath.Join(chrootMountPath, "rootfs.gz"))
+	return isRoot, closeMount()
 }

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
-	"sync"
 
 	"github.com/google/uuid"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
 	"github.com/FuturFusion/migration-manager/internal/transaction"
+	"github.com/FuturFusion/migration-manager/internal/util"
 	"github.com/FuturFusion/migration-manager/shared/api"
 	"github.com/FuturFusion/migration-manager/shared/api/event"
 )
@@ -22,34 +22,36 @@ import (
 var artifactsCmd = APIEndpoint{
 	Path: "artifacts",
 
-	Get:  APIEndpointAction{Handler: artifactsGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: TokenAuthenticate},
-	Post: APIEndpointAction{Handler: artifactsPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanCreate), Authenticator: TokenAuthenticate},
+	Get:  APIEndpointAction{Handler: artifactsGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: workerQueryAuthenticate},
+	Post: APIEndpointAction{Handler: artifactsPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanCreate)},
 }
 
 var artifactCmd = APIEndpoint{
 	Path: "artifacts/{uuid}",
 
-	Get:    APIEndpointAction{Handler: artifactGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: TokenAuthenticate},
-	Put:    APIEndpointAction{Handler: artifactPut, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: TokenAuthenticate},
-	Delete: APIEndpointAction{Handler: artifactDelete, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanDelete), Authenticator: TokenAuthenticate},
+	Get:    APIEndpointAction{Handler: artifactGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView)},
+	Put:    APIEndpointAction{Handler: artifactPut, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit)},
+	Delete: APIEndpointAction{Handler: artifactDelete, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanDelete)},
 }
 
 var artifactFilesCmd = APIEndpoint{
 	Path: "artifacts/{uuid}/files",
 
-	Post: APIEndpointAction{Handler: artifactFilesPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit), Authenticator: TokenAuthenticate},
+	Post: APIEndpointAction{Handler: artifactFilesPost, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit)},
 }
 
 var artifactFileCmd = APIEndpoint{
 	Path: "artifacts/{uuid}/files/{name}",
 
-	Get:    APIEndpointAction{Handler: artifactFileGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: TokenAuthenticate},
-	Delete: APIEndpointAction{Handler: artifactFileDelete, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanDelete), Authenticator: TokenAuthenticate},
+	Get:    APIEndpointAction{Handler: artifactFileGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: workerQueryAuthenticate},
+	Delete: APIEndpointAction{Handler: artifactFileDelete, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanDelete)},
 }
 
-// artifactLock helps to manage concurrent reads and writes of artifact files.
-// Many reads can occur, but a write should wait on existing reads, and once acquired block future reads.
-var artifactLock sync.RWMutex
+// artifactLock serializes artifact updates, deletion and file operations by UUID.
+// These handlers acquire the lock before reading the artifact. The collection
+// and single-artifact metadata GETs take no lock. A file GET releases the lock
+// before the response opens the file.
+var artifactLock util.IDLock[uuid.UUID] = util.NewIDLock[uuid.UUID]()
 
 // swagger:operation GET /1.0/artifacts artifacts artifacts_get
 //
@@ -254,14 +256,13 @@ func artifactPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	artifactLock.Lock(artUUID)
+	defer artifactLock.Unlock(artUUID)
+
 	art, err := d.artifact.GetByUUID(r.Context(), artUUID)
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// lock the artifact for writing.
-	artifactLock.Lock()
-	defer artifactLock.Unlock()
 
 	art.Properties = apiArtifact
 	err = d.artifact.Update(r.Context(), artUUID, art)
@@ -310,9 +311,8 @@ func artifactDelete(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// lock the artifact for writing.
-	artifactLock.Lock()
-	defer artifactLock.Unlock()
+	artifactLock.Lock(artUUID)
+	defer artifactLock.Unlock(artUUID)
 
 	force := r.URL.Query().Get("force") == "1"
 	var art *migration.Artifact
@@ -384,6 +384,9 @@ func artifactFilesPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	artifactLock.Lock(artUUID)
+	defer artifactLock.Unlock(artUUID)
+
 	art, err := d.artifact.GetByUUID(r.Context(), artUUID)
 	if err != nil {
 		return response.SmartError(err)
@@ -393,10 +396,6 @@ func artifactFilesPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// lock the artifact for writing.
-	artifactLock.Lock()
-	defer artifactLock.Unlock()
 
 	err = d.artifact.WriteFile(art.UUID, defaultFileName, r.Body)
 	if err != nil {
@@ -454,14 +453,13 @@ func artifactFileGet(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(fmt.Errorf("Required 'name' value is missing"))
 	}
 
+	artifactLock.Lock(artUUID)
+	defer artifactLock.Unlock(artUUID)
+
 	art, err := d.artifact.GetByUUID(r.Context(), artUUID)
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// lock the artifact for reading.
-	artifactLock.RLock()
-	defer artifactLock.RUnlock()
 
 	if !slices.Contains(art.Files, fileName) {
 		return response.NotFound(fmt.Errorf("File %q not found in artifact %q", fileName, artUUID))
@@ -498,6 +496,8 @@ func artifactFileGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func artifactFileDelete(d *Daemon, r *http.Request) response.Response {
@@ -512,14 +512,19 @@ func artifactFileDelete(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(fmt.Errorf("Required 'name' value is missing"))
 	}
 
+	artifactLock.Lock(artUUID)
+	defer artifactLock.Unlock(artUUID)
+
 	art, err := d.artifact.GetByUUID(r.Context(), artUUID)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	// lock the artifact for writing.
-	artifactLock.Lock()
-	defer artifactLock.Unlock()
+	// Only a file that the artifact lists can be deleted: the name comes from the request path, which can hold an
+	// escaped path separator.
+	if !slices.Contains(art.Files, fileName) {
+		return response.NotFound(fmt.Errorf("File %q not found in artifact %q", fileName, artUUID))
+	}
 
 	err = d.artifact.DeleteFile(art.UUID, fileName)
 	if err != nil {

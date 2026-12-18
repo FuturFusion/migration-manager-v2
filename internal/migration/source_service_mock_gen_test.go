@@ -21,6 +21,9 @@ var _ migration.SourceService = &SourceServiceMock{}
 //
 //		// make and configure a mocked migration.SourceService
 //		mockedSourceService := &SourceServiceMock{
+//			CheckModifiableFunc: func(ctx context.Context, name string, instanceService migration.InstanceService) error {
+//				panic("mock out the CheckModifiable method")
+//			},
 //			CreateFunc: func(ctx context.Context, source migration.Source) (migration.Source, error) {
 //				panic("mock out the Create method")
 //			},
@@ -36,20 +39,17 @@ var _ migration.SourceService = &SourceServiceMock{}
 //			GetByNameFunc: func(ctx context.Context, name string) (*migration.Source, error) {
 //				panic("mock out the GetByName method")
 //			},
-//			GetCachedImportsFunc: func(sourceName string) int {
-//				panic("mock out the GetCachedImports method")
+//			MarkLoginRefusedFunc: func(ctx context.Context, name string, original []byte) (bool, error) {
+//				panic("mock out the MarkLoginRefused method")
 //			},
-//			InitImportCacheFunc: func(initial map[string]int) error {
-//				panic("mock out the InitImportCache method")
-//			},
-//			RecordActiveImportFunc: func(sourceName string)  {
-//				panic("mock out the RecordActiveImport method")
-//			},
-//			RemoveActiveImportFunc: func(sourceName string)  {
-//				panic("mock out the RemoveActiveImport method")
+//			PrepareUpdateFunc: func(ctx context.Context, source *migration.Source) error {
+//				panic("mock out the PrepareUpdate method")
 //			},
 //			UpdateFunc: func(ctx context.Context, name string, source *migration.Source, instanceService migration.InstanceService) error {
 //				panic("mock out the Update method")
+//			},
+//			UpdateCredentialsFunc: func(ctx context.Context, name string, candidate *migration.Source, instanceService migration.InstanceService) error {
+//				panic("mock out the UpdateCredentials method")
 //			},
 //		}
 //
@@ -58,6 +58,9 @@ var _ migration.SourceService = &SourceServiceMock{}
 //
 //	}
 type SourceServiceMock struct {
+	// CheckModifiableFunc mocks the CheckModifiable method.
+	CheckModifiableFunc func(ctx context.Context, name string, instanceService migration.InstanceService) error
+
 	// CreateFunc mocks the Create method.
 	CreateFunc func(ctx context.Context, source migration.Source) (migration.Source, error)
 
@@ -73,23 +76,29 @@ type SourceServiceMock struct {
 	// GetByNameFunc mocks the GetByName method.
 	GetByNameFunc func(ctx context.Context, name string) (*migration.Source, error)
 
-	// GetCachedImportsFunc mocks the GetCachedImports method.
-	GetCachedImportsFunc func(sourceName string) int
+	// MarkLoginRefusedFunc mocks the MarkLoginRefused method.
+	MarkLoginRefusedFunc func(ctx context.Context, name string, original []byte) (bool, error)
 
-	// InitImportCacheFunc mocks the InitImportCache method.
-	InitImportCacheFunc func(initial map[string]int) error
-
-	// RecordActiveImportFunc mocks the RecordActiveImport method.
-	RecordActiveImportFunc func(sourceName string)
-
-	// RemoveActiveImportFunc mocks the RemoveActiveImport method.
-	RemoveActiveImportFunc func(sourceName string)
+	// PrepareUpdateFunc mocks the PrepareUpdate method.
+	PrepareUpdateFunc func(ctx context.Context, source *migration.Source) error
 
 	// UpdateFunc mocks the Update method.
 	UpdateFunc func(ctx context.Context, name string, source *migration.Source, instanceService migration.InstanceService) error
 
+	// UpdateCredentialsFunc mocks the UpdateCredentials method.
+	UpdateCredentialsFunc func(ctx context.Context, name string, candidate *migration.Source, instanceService migration.InstanceService) error
+
 	// calls tracks calls to the methods.
 	calls struct {
+		// CheckModifiable holds details about calls to the CheckModifiable method.
+		CheckModifiable []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Name is the name argument value.
+			Name string
+			// InstanceService is the instanceService argument value.
+			InstanceService migration.InstanceService
+		}
 		// Create holds details about calls to the Create method.
 		Create []struct {
 			// Ctx is the ctx argument value.
@@ -127,25 +136,21 @@ type SourceServiceMock struct {
 			// Name is the name argument value.
 			Name string
 		}
-		// GetCachedImports holds details about calls to the GetCachedImports method.
-		GetCachedImports []struct {
-			// SourceName is the sourceName argument value.
-			SourceName string
+		// MarkLoginRefused holds details about calls to the MarkLoginRefused method.
+		MarkLoginRefused []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Name is the name argument value.
+			Name string
+			// Original is the original argument value.
+			Original []byte
 		}
-		// InitImportCache holds details about calls to the InitImportCache method.
-		InitImportCache []struct {
-			// Initial is the initial argument value.
-			Initial map[string]int
-		}
-		// RecordActiveImport holds details about calls to the RecordActiveImport method.
-		RecordActiveImport []struct {
-			// SourceName is the sourceName argument value.
-			SourceName string
-		}
-		// RemoveActiveImport holds details about calls to the RemoveActiveImport method.
-		RemoveActiveImport []struct {
-			// SourceName is the sourceName argument value.
-			SourceName string
+		// PrepareUpdate holds details about calls to the PrepareUpdate method.
+		PrepareUpdate []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Source is the source argument value.
+			Source *migration.Source
 		}
 		// Update holds details about calls to the Update method.
 		Update []struct {
@@ -158,17 +163,68 @@ type SourceServiceMock struct {
 			// InstanceService is the instanceService argument value.
 			InstanceService migration.InstanceService
 		}
+		// UpdateCredentials holds details about calls to the UpdateCredentials method.
+		UpdateCredentials []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Name is the name argument value.
+			Name string
+			// Candidate is the candidate argument value.
+			Candidate *migration.Source
+			// InstanceService is the instanceService argument value.
+			InstanceService migration.InstanceService
+		}
 	}
-	lockCreate             sync.RWMutex
-	lockDeleteByName       sync.RWMutex
-	lockGetAll             sync.RWMutex
-	lockGetAllNames        sync.RWMutex
-	lockGetByName          sync.RWMutex
-	lockGetCachedImports   sync.RWMutex
-	lockInitImportCache    sync.RWMutex
-	lockRecordActiveImport sync.RWMutex
-	lockRemoveActiveImport sync.RWMutex
-	lockUpdate             sync.RWMutex
+	lockCheckModifiable   sync.RWMutex
+	lockCreate            sync.RWMutex
+	lockDeleteByName      sync.RWMutex
+	lockGetAll            sync.RWMutex
+	lockGetAllNames       sync.RWMutex
+	lockGetByName         sync.RWMutex
+	lockMarkLoginRefused  sync.RWMutex
+	lockPrepareUpdate     sync.RWMutex
+	lockUpdate            sync.RWMutex
+	lockUpdateCredentials sync.RWMutex
+}
+
+// CheckModifiable calls CheckModifiableFunc.
+func (mock *SourceServiceMock) CheckModifiable(ctx context.Context, name string, instanceService migration.InstanceService) error {
+	if mock.CheckModifiableFunc == nil {
+		panic("SourceServiceMock.CheckModifiableFunc: method is nil but SourceService.CheckModifiable was just called")
+	}
+	callInfo := struct {
+		Ctx             context.Context
+		Name            string
+		InstanceService migration.InstanceService
+	}{
+		Ctx:             ctx,
+		Name:            name,
+		InstanceService: instanceService,
+	}
+	mock.lockCheckModifiable.Lock()
+	mock.calls.CheckModifiable = append(mock.calls.CheckModifiable, callInfo)
+	mock.lockCheckModifiable.Unlock()
+	return mock.CheckModifiableFunc(ctx, name, instanceService)
+}
+
+// CheckModifiableCalls gets all the calls that were made to CheckModifiable.
+// Check the length with:
+//
+//	len(mockedSourceService.CheckModifiableCalls())
+func (mock *SourceServiceMock) CheckModifiableCalls() []struct {
+	Ctx             context.Context
+	Name            string
+	InstanceService migration.InstanceService
+} {
+	var calls []struct {
+		Ctx             context.Context
+		Name            string
+		InstanceService migration.InstanceService
+	}
+	mock.lockCheckModifiable.RLock()
+	calls = mock.calls.CheckModifiable
+	mock.lockCheckModifiable.RUnlock()
+	return calls
 }
 
 // Create calls CreateFunc.
@@ -355,131 +411,79 @@ func (mock *SourceServiceMock) GetByNameCalls() []struct {
 	return calls
 }
 
-// GetCachedImports calls GetCachedImportsFunc.
-func (mock *SourceServiceMock) GetCachedImports(sourceName string) int {
-	if mock.GetCachedImportsFunc == nil {
-		panic("SourceServiceMock.GetCachedImportsFunc: method is nil but SourceService.GetCachedImports was just called")
+// MarkLoginRefused calls MarkLoginRefusedFunc.
+func (mock *SourceServiceMock) MarkLoginRefused(ctx context.Context, name string, original []byte) (bool, error) {
+	if mock.MarkLoginRefusedFunc == nil {
+		panic("SourceServiceMock.MarkLoginRefusedFunc: method is nil but SourceService.MarkLoginRefused was just called")
 	}
 	callInfo := struct {
-		SourceName string
+		Ctx      context.Context
+		Name     string
+		Original []byte
 	}{
-		SourceName: sourceName,
+		Ctx:      ctx,
+		Name:     name,
+		Original: original,
 	}
-	mock.lockGetCachedImports.Lock()
-	mock.calls.GetCachedImports = append(mock.calls.GetCachedImports, callInfo)
-	mock.lockGetCachedImports.Unlock()
-	return mock.GetCachedImportsFunc(sourceName)
+	mock.lockMarkLoginRefused.Lock()
+	mock.calls.MarkLoginRefused = append(mock.calls.MarkLoginRefused, callInfo)
+	mock.lockMarkLoginRefused.Unlock()
+	return mock.MarkLoginRefusedFunc(ctx, name, original)
 }
 
-// GetCachedImportsCalls gets all the calls that were made to GetCachedImports.
+// MarkLoginRefusedCalls gets all the calls that were made to MarkLoginRefused.
 // Check the length with:
 //
-//	len(mockedSourceService.GetCachedImportsCalls())
-func (mock *SourceServiceMock) GetCachedImportsCalls() []struct {
-	SourceName string
+//	len(mockedSourceService.MarkLoginRefusedCalls())
+func (mock *SourceServiceMock) MarkLoginRefusedCalls() []struct {
+	Ctx      context.Context
+	Name     string
+	Original []byte
 } {
 	var calls []struct {
-		SourceName string
+		Ctx      context.Context
+		Name     string
+		Original []byte
 	}
-	mock.lockGetCachedImports.RLock()
-	calls = mock.calls.GetCachedImports
-	mock.lockGetCachedImports.RUnlock()
+	mock.lockMarkLoginRefused.RLock()
+	calls = mock.calls.MarkLoginRefused
+	mock.lockMarkLoginRefused.RUnlock()
 	return calls
 }
 
-// InitImportCache calls InitImportCacheFunc.
-func (mock *SourceServiceMock) InitImportCache(initial map[string]int) error {
-	if mock.InitImportCacheFunc == nil {
-		panic("SourceServiceMock.InitImportCacheFunc: method is nil but SourceService.InitImportCache was just called")
+// PrepareUpdate calls PrepareUpdateFunc.
+func (mock *SourceServiceMock) PrepareUpdate(ctx context.Context, source *migration.Source) error {
+	if mock.PrepareUpdateFunc == nil {
+		panic("SourceServiceMock.PrepareUpdateFunc: method is nil but SourceService.PrepareUpdate was just called")
 	}
 	callInfo := struct {
-		Initial map[string]int
+		Ctx    context.Context
+		Source *migration.Source
 	}{
-		Initial: initial,
+		Ctx:    ctx,
+		Source: source,
 	}
-	mock.lockInitImportCache.Lock()
-	mock.calls.InitImportCache = append(mock.calls.InitImportCache, callInfo)
-	mock.lockInitImportCache.Unlock()
-	return mock.InitImportCacheFunc(initial)
+	mock.lockPrepareUpdate.Lock()
+	mock.calls.PrepareUpdate = append(mock.calls.PrepareUpdate, callInfo)
+	mock.lockPrepareUpdate.Unlock()
+	return mock.PrepareUpdateFunc(ctx, source)
 }
 
-// InitImportCacheCalls gets all the calls that were made to InitImportCache.
+// PrepareUpdateCalls gets all the calls that were made to PrepareUpdate.
 // Check the length with:
 //
-//	len(mockedSourceService.InitImportCacheCalls())
-func (mock *SourceServiceMock) InitImportCacheCalls() []struct {
-	Initial map[string]int
+//	len(mockedSourceService.PrepareUpdateCalls())
+func (mock *SourceServiceMock) PrepareUpdateCalls() []struct {
+	Ctx    context.Context
+	Source *migration.Source
 } {
 	var calls []struct {
-		Initial map[string]int
+		Ctx    context.Context
+		Source *migration.Source
 	}
-	mock.lockInitImportCache.RLock()
-	calls = mock.calls.InitImportCache
-	mock.lockInitImportCache.RUnlock()
-	return calls
-}
-
-// RecordActiveImport calls RecordActiveImportFunc.
-func (mock *SourceServiceMock) RecordActiveImport(sourceName string) {
-	if mock.RecordActiveImportFunc == nil {
-		panic("SourceServiceMock.RecordActiveImportFunc: method is nil but SourceService.RecordActiveImport was just called")
-	}
-	callInfo := struct {
-		SourceName string
-	}{
-		SourceName: sourceName,
-	}
-	mock.lockRecordActiveImport.Lock()
-	mock.calls.RecordActiveImport = append(mock.calls.RecordActiveImport, callInfo)
-	mock.lockRecordActiveImport.Unlock()
-	mock.RecordActiveImportFunc(sourceName)
-}
-
-// RecordActiveImportCalls gets all the calls that were made to RecordActiveImport.
-// Check the length with:
-//
-//	len(mockedSourceService.RecordActiveImportCalls())
-func (mock *SourceServiceMock) RecordActiveImportCalls() []struct {
-	SourceName string
-} {
-	var calls []struct {
-		SourceName string
-	}
-	mock.lockRecordActiveImport.RLock()
-	calls = mock.calls.RecordActiveImport
-	mock.lockRecordActiveImport.RUnlock()
-	return calls
-}
-
-// RemoveActiveImport calls RemoveActiveImportFunc.
-func (mock *SourceServiceMock) RemoveActiveImport(sourceName string) {
-	if mock.RemoveActiveImportFunc == nil {
-		panic("SourceServiceMock.RemoveActiveImportFunc: method is nil but SourceService.RemoveActiveImport was just called")
-	}
-	callInfo := struct {
-		SourceName string
-	}{
-		SourceName: sourceName,
-	}
-	mock.lockRemoveActiveImport.Lock()
-	mock.calls.RemoveActiveImport = append(mock.calls.RemoveActiveImport, callInfo)
-	mock.lockRemoveActiveImport.Unlock()
-	mock.RemoveActiveImportFunc(sourceName)
-}
-
-// RemoveActiveImportCalls gets all the calls that were made to RemoveActiveImport.
-// Check the length with:
-//
-//	len(mockedSourceService.RemoveActiveImportCalls())
-func (mock *SourceServiceMock) RemoveActiveImportCalls() []struct {
-	SourceName string
-} {
-	var calls []struct {
-		SourceName string
-	}
-	mock.lockRemoveActiveImport.RLock()
-	calls = mock.calls.RemoveActiveImport
-	mock.lockRemoveActiveImport.RUnlock()
+	mock.lockPrepareUpdate.RLock()
+	calls = mock.calls.PrepareUpdate
+	mock.lockPrepareUpdate.RUnlock()
 	return calls
 }
 
@@ -524,5 +528,49 @@ func (mock *SourceServiceMock) UpdateCalls() []struct {
 	mock.lockUpdate.RLock()
 	calls = mock.calls.Update
 	mock.lockUpdate.RUnlock()
+	return calls
+}
+
+// UpdateCredentials calls UpdateCredentialsFunc.
+func (mock *SourceServiceMock) UpdateCredentials(ctx context.Context, name string, candidate *migration.Source, instanceService migration.InstanceService) error {
+	if mock.UpdateCredentialsFunc == nil {
+		panic("SourceServiceMock.UpdateCredentialsFunc: method is nil but SourceService.UpdateCredentials was just called")
+	}
+	callInfo := struct {
+		Ctx             context.Context
+		Name            string
+		Candidate       *migration.Source
+		InstanceService migration.InstanceService
+	}{
+		Ctx:             ctx,
+		Name:            name,
+		Candidate:       candidate,
+		InstanceService: instanceService,
+	}
+	mock.lockUpdateCredentials.Lock()
+	mock.calls.UpdateCredentials = append(mock.calls.UpdateCredentials, callInfo)
+	mock.lockUpdateCredentials.Unlock()
+	return mock.UpdateCredentialsFunc(ctx, name, candidate, instanceService)
+}
+
+// UpdateCredentialsCalls gets all the calls that were made to UpdateCredentials.
+// Check the length with:
+//
+//	len(mockedSourceService.UpdateCredentialsCalls())
+func (mock *SourceServiceMock) UpdateCredentialsCalls() []struct {
+	Ctx             context.Context
+	Name            string
+	Candidate       *migration.Source
+	InstanceService migration.InstanceService
+} {
+	var calls []struct {
+		Ctx             context.Context
+		Name            string
+		Candidate       *migration.Source
+		InstanceService migration.InstanceService
+	}
+	mock.lockUpdateCredentials.RLock()
+	calls = mock.calls.UpdateCredentials
+	mock.lockUpdateCredentials.RUnlock()
 	return calls
 }

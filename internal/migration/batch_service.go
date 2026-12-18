@@ -1,7 +1,9 @@
 package migration
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,48 +22,41 @@ import (
 
 type batchService struct {
 	repo     BatchRepo
+	queue    QueueRepo
 	instance InstanceService
 
-	scriptletLoader *incusScriptlet.Loader
+	// owners holds the temporary owners of instances. A nil registry holds no owners.
+	owners *EntryOwners
 
-	importCache *util.Cache[string, int]
+	scriptletLoader *incusScriptlet.Loader
 }
 
 var _ BatchService = &batchService{}
 
-func NewBatchService(repo BatchRepo, instance InstanceService) batchService {
-	return batchService{
+// BatchServiceOption configures a batch service.
+type BatchServiceOption func(s *batchService)
+
+// WithBatchEntryOwners gives the batch service the owner registry that it shares with the queue and instance services.
+func WithBatchEntryOwners(owners *EntryOwners, queue QueueRepo) BatchServiceOption {
+	return func(s *batchService) {
+		s.owners = owners
+		s.queue = queue
+	}
+}
+
+func NewBatchService(repo BatchRepo, instance InstanceService, opts ...BatchServiceOption) batchService {
+	batchSvc := batchService{
 		repo:     repo,
 		instance: instance,
 
 		scriptletLoader: incusScriptlet.NewLoader(),
-		importCache:     util.NewCache[string, int](),
 	}
-}
 
-func (s batchService) InitImportCache(initial map[string]int) error {
-	return s.importCache.Replace(initial)
-}
+	for _, opt := range opts {
+		opt(&batchSvc)
+	}
 
-func (s batchService) GetCachedImports(batchName string) int {
-	val, _ := s.importCache.Read(batchName)
-	return val
-}
-
-func (s batchService) RecordActiveImport(batchName string) {
-	s.importCache.Write(batchName, 1, func(existingVal, newVal int) int {
-		return existingVal + newVal
-	})
-}
-
-func (s batchService) RemoveActiveImport(batchName string) {
-	s.importCache.Write(batchName, 1, func(existingVal, newVal int) int {
-		if existingVal > 0 {
-			return existingVal - newVal
-		}
-
-		return existingVal
-	})
+	return batchSvc
 }
 
 func (s batchService) Create(ctx context.Context, batch Batch) (Batch, error) {
@@ -126,15 +121,19 @@ func (s batchService) canUpdateRunningBatch(ctx context.Context, queueSvc QueueS
 		return nil
 	}
 
-	// If the constraints changed, keep a list of all old and new constraints to check if any matching queue entry is already committed.
+	// Check additions first to preserve error precedence, then removals in their original order.
 	var constraintsToCheck []api.BatchConstraint
 	if !slices.Equal(oldBatch.Constraints, newBatch.Constraints) {
-		constraintsToCheck = oldBatch.Constraints
-		for _, c := range newBatch.Constraints {
-			if !slices.Contains(constraintsToCheck, c) {
-				constraintsToCheck = append(constraintsToCheck, c)
+		addDifference := func(from, other []api.BatchConstraint) {
+			for _, c := range from {
+				if !slices.Contains(other, c) && !slices.Contains(constraintsToCheck, c) {
+					constraintsToCheck = append(constraintsToCheck, c)
+				}
 			}
 		}
+
+		addDifference(newBatch.Constraints, oldBatch.Constraints)
+		addDifference(oldBatch.Constraints, newBatch.Constraints)
 	}
 
 	queueEntries, err := queueSvc.GetAllByBatch(ctx, oldBatch.Name)
@@ -159,12 +158,7 @@ func (s batchService) canUpdateRunningBatch(ctx context.Context, queueSvc QueueS
 			queueMap[q.InstanceUUID] = q
 		}
 
-		for i, c := range constraintsToCheck {
-			// If the constraint at this index hasn't changed, then we don't need to check it.
-			if i < len(oldBatch.Constraints) && oldBatch.Constraints[i] == c {
-				continue
-			}
-
+		for _, c := range constraintsToCheck {
 			for _, inst := range instances {
 				match, err := inst.MatchesCriteria(c.IncludeExpression, false)
 				if err != nil {
@@ -232,6 +226,11 @@ func (s batchService) Update(ctx context.Context, queueSvc QueueService, name st
 			return err
 		}
 
+		err = oldBatch.CheckReset(ctx, s.owners, s.queue)
+		if err != nil {
+			return err
+		}
+
 		if oldBatch.Status != api.BATCHSTATUS_DEFINED && !util.InTestingMode() {
 			err := s.canUpdateRunningBatch(ctx, queueSvc, *batch, *oldBatch)
 			if err != nil {
@@ -274,6 +273,11 @@ func (s batchService) UpdateStatusByName(ctx context.Context, name string, statu
 	err := transaction.Do(ctx, func(ctx context.Context) error {
 		var err error
 		batch, err = s.repo.GetByName(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		err = batch.CheckReset(ctx, s.owners, s.queue)
 		if err != nil {
 			return err
 		}
@@ -370,6 +374,11 @@ func (s batchService) DeleteByName(ctx context.Context, name string) error {
 			return err
 		}
 
+		err = oldBatch.CheckReset(ctx, s.owners, s.queue)
+		if err != nil {
+			return err
+		}
+
 		if oldBatch.Status == api.BATCHSTATUS_RUNNING {
 			return fmt.Errorf("Cannot delete batch %q: Currently in a migration phase: %w", name, ErrOperationNotPermitted)
 		}
@@ -391,76 +400,166 @@ func (s batchService) DeleteByName(ctx context.Context, name string) error {
 	})
 }
 
+// batchStartInputs are the values that a batch start reads before it runs the placement scriptlets.
+type batchStartInputs struct {
+	batch     *Batch
+	windows   Windows
+	networks  Networks
+	members   map[uuid.UUID]bool
+	instances map[uuid.UUID]Instance
+
+	// unfinished is true when the batch holds an own queue entry that is not finished, failed or cancelled (#264).
+	unfinished bool
+
+	// queued holds the instances of the own queue entries of the batch, from an earlier run.
+	queued map[uuid.UUID]bool
+}
+
+// readBatchStartInputs reads a batch that can start, its windows, its instances that are not queued and their networks.
+func (s batchService) readBatchStartInputs(ctx context.Context, batchName string, windowSvc WindowService, networkSvc NetworkService, queueSvc QueueService) (batchStartInputs, error) {
+	batch, err := s.GetByName(ctx, batchName)
+	if err != nil {
+		return batchStartInputs{}, err
+	}
+
+	err = batch.CheckReset(ctx, s.owners, s.queue)
+	if err != nil {
+		return batchStartInputs{}, err
+	}
+
+	// Ensure batch is in a state that is ready to start.
+	if !batch.CanStart() {
+		return batchStartInputs{}, fmt.Errorf("Cannot start batch %q in its current state '%s': %w", batch.Name, batch.Status, ErrOperationNotPermitted)
+	}
+
+	windows, err := windowSvc.GetAllByBatch(ctx, batchName)
+	if err != nil {
+		return batchStartInputs{}, fmt.Errorf("Failed to get migration windows for batch %q: %w", batchName, err)
+	}
+
+	err = windows.HasValidWindow()
+	if err != nil {
+		return batchStartInputs{}, fmt.Errorf("Cannot start batch %q with invalid migration windows: %w", batch.Name, err)
+	}
+
+	networks, err := networkSvc.GetAll(ctx)
+	if err != nil {
+		return batchStartInputs{}, fmt.Errorf("Failed to get networks for batch %q: %w", batch.Name, err)
+	}
+
+	queueEntries, err := queueSvc.GetAll(ctx)
+	if err != nil {
+		return batchStartInputs{}, fmt.Errorf("Failed to get queue entries: %w", err)
+	}
+
+	// A stopped or failed batch holds its unfinished entries, so it can run again for them alone.
+	queueMap := make(map[uuid.UUID]bool, len(queueEntries))
+	queued := map[uuid.UUID]bool{}
+	var unfinished bool
+	for _, entry := range queueEntries {
+		queueMap[entry.InstanceUUID] = true
+		if entry.BatchName == batch.Name {
+			queued[entry.InstanceUUID] = true
+		}
+
+		if entry.BatchName == batch.Name && !slices.Contains([]api.MigrationStatusType{api.MIGRATIONSTATUS_FINISHED, api.MIGRATIONSTATUS_ERROR, api.MIGRATIONSTATUS_CANCELED}, entry.MigrationStatus) {
+			unfinished = true
+		}
+	}
+
+	batchInstances, err := s.instance.GetAllByBatch(ctx, batch.Name)
+	if err != nil {
+		return batchStartInputs{}, fmt.Errorf("Failed to get instances for batch %q: %w", batch.Name, err)
+	}
+
+	instances := map[uuid.UUID]Instance{}
+	assigned := map[uuid.UUID]bool{}
+	members := Instances{}
+	for _, inst := range batchInstances {
+		assigned[inst.UUID] = true
+		if queueMap[inst.UUID] {
+			slog.Warn("Instance is already queued, ignoring", slog.String("batch", batchName), slog.String("instance", inst.Properties.Location))
+			continue
+		}
+
+		instances[inst.UUID] = inst
+		members = append(members, inst)
+	}
+
+	if len(instances) == 0 && !unfinished {
+		return batchStartInputs{}, fmt.Errorf("Cannot start batch %q with no instances", batch.Name)
+	}
+
+	return batchStartInputs{batch: batch, windows: windows, networks: FilterUsedNetworks(networks, members), members: assigned, instances: instances, unfinished: unfinished, queued: queued}, nil
+}
+
+// StartBatchByName queues the instances of a batch and sets it to running. The placement scriptlets run with no
+// transaction; the write then reads the batch, its instances, windows and networks again and refuses when they changed
+// meanwhile. Call it outside any transaction.
 func (s batchService) StartBatchByName(ctx context.Context, batchName string, windowSvc WindowService, networkSvc NetworkService, queueSvc QueueService) (*Batch, error) {
 	if batchName == "" {
 		return nil, fmt.Errorf("Batch name cannot be empty: %w", ErrOperationNotPermitted)
 	}
 
-	var batch *Batch
+	if transaction.InTransaction(ctx) {
+		return nil, fmt.Errorf("Cannot start batch %q inside an open transaction", batchName)
+	}
+
+	var inputs batchStartInputs
 	err := transaction.Do(ctx, func(ctx context.Context) error {
-		// Get the batch to start.
 		var err error
-		batch, err = s.GetByName(ctx, batchName)
+		inputs, err = s.readBatchStartInputs(ctx, batchName, windowSvc, networkSvc, queueSvc)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Run the placement scriptlets with no transaction: a slow scriptlet must not hold the only database connection.
+	placements := make(map[uuid.UUID]*api.Placement, len(inputs.instances))
+	for _, inst := range inputs.instances {
+		usedNetworks := FilterUsedNetworks(inputs.networks, Instances{inst})
+		placement, err := s.DeterminePlacement(ctx, inst, usedNetworks, *inputs.batch, inputs.windows)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to run scriptlet for instance %q: %w", inst.Properties.Location, err)
+		}
+
+		placements[inst.UUID] = placement
+	}
+
+	var batch *Batch
+	err = transaction.Do(ctx, func(ctx context.Context) error {
+		// The placements are valid only for the inputs that the scriptlets read.
+		current, err := s.readBatchStartInputs(ctx, batchName, windowSvc, networkSvc, queueSvc)
 		if err != nil {
 			return err
 		}
 
-		// Ensure batch is in a state that is ready to start.
-		if !batch.CanStart() {
-			return fmt.Errorf("Cannot start batch %q in its current state '%s': %w", batch.Name, batch.Status, ErrOperationNotPermitted)
+		if !reflect.DeepEqual(current, inputs) {
+			return fmt.Errorf("Batch %q, its instances, windows or networks changed while the placement ran; try again: %w", batchName, ErrOperationNotPermitted)
 		}
 
-		windows, err := windowSvc.GetAllByBatch(ctx, batchName)
-		if err != nil {
-			return fmt.Errorf("Failed to get migration windows for batch %q: %w", batchName, err)
-		}
+		batch = current.batch
 
-		err = windows.HasValidWindow()
-		if err != nil {
-			return fmt.Errorf("Cannot start batch %q with invalid migration windows: %w", batch.Name, err)
-		}
-
-		networks, err := networkSvc.GetAll(ctx)
-		if err != nil {
-			return fmt.Errorf("Failed to get networks for batch %q: %w", batch.Name, err)
-		}
-
-		queueEntries, err := queueSvc.GetAll(ctx)
-		if err != nil {
-			return fmt.Errorf("Failed to get queue entries: %w", err)
-		}
-
-		queueMap := make(map[uuid.UUID]bool, len(queueEntries))
-		for _, entry := range queueEntries {
-			queueMap[entry.InstanceUUID] = true
-		}
-
-		batchInstances, err := s.instance.GetAllByBatch(ctx, batch.Name)
-		if err != nil {
-			return fmt.Errorf("Failed to get instances for batch %q: %w", batch.Name, err)
-		}
-
-		instances := map[uuid.UUID]Instance{}
-		for _, inst := range batchInstances {
-			if queueMap[inst.UUID] {
-				slog.Warn("Instance is already queued, ignoring", slog.String("batch", batchName), slog.String("instance", inst.Properties.Location))
-				continue
-			}
-
-			instances[inst.UUID] = inst
-		}
-
-		if len(instances) == 0 {
-			return fmt.Errorf("Cannot start batch %q with no instances", batch.Name)
-		}
-
-		for _, inst := range instances {
-			usedNetworks := FilterUsedNetworks(networks, Instances{inst})
-			placement, err := s.DeterminePlacement(ctx, inst, usedNetworks, *batch, windows)
+		// An administrative action on the source VM must end first. The check runs after the reads of this
+		// transaction, so the one database connection orders it with ReserveInstance.
+		for _, inst := range current.instances {
+			err = s.owners.Busy(inst.UUID)
 			if err != nil {
-				return fmt.Errorf("Failed to run scriptlet for instance %q: %w", inst.Properties.Location, err)
+				return fmt.Errorf("Cannot start batch %q: %w", batch.Name, err)
 			}
+		}
 
+		// A batch that ran before holds queue entries, and an unfinished one can be the only reason that it starts. An
+		// operation that owns one of them, for example a reset of the batch or a cancel, must end first.
+		for id := range current.queued {
+			err = s.owners.Busy(id)
+			if err != nil {
+				return fmt.Errorf("Cannot start batch %q: %w", batch.Name, err)
+			}
+		}
+
+		for _, inst := range current.instances {
 			secret, err := uuid.NewRandom()
 			if err != nil {
 				return err
@@ -491,7 +590,7 @@ func (s batchService) StartBatchByName(ctx context.Context, batchName string, wi
 				SecretToken:            secret,
 				MigrationStatus:        status,
 				MigrationStatusMessage: message,
-				Placement:              *placement,
+				Placement:              *placements[inst.UUID],
 			})
 			if err != nil {
 				return err
@@ -507,7 +606,7 @@ func (s batchService) StartBatchByName(ctx context.Context, batchName string, wi
 		return nil, err
 	}
 
-	return batch, err
+	return batch, nil
 }
 
 func (s batchService) StopBatchByName(ctx context.Context, name string) (*Batch, error) {
@@ -520,6 +619,11 @@ func (s batchService) StopBatchByName(ctx context.Context, name string) (*Batch,
 		// Get the batch to stop.
 		var err error
 		batch, err = s.GetByName(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		err = batch.CheckReset(ctx, s.owners, s.queue)
 		if err != nil {
 			return err
 		}
@@ -545,7 +649,7 @@ func (s batchService) DeterminePlacement(ctx context.Context, instance Instance,
 		return batch.GetIncusPlacement(instance, usedNetworks, api.Placement{})
 	}
 
-	apiNetworks := make([]api.Network, len(usedNetworks))
+	apiNetworks := make([]api.Network, 0, len(usedNetworks))
 	for _, n := range usedNetworks {
 		apiNet, err := n.ToAPI()
 		if err != nil {
@@ -555,12 +659,14 @@ func (s batchService) DeterminePlacement(ctx context.Context, instance Instance,
 		apiNetworks = append(apiNetworks, *apiNet)
 	}
 
-	err := scriptlet.BatchPlacementSet(s.scriptletLoader, batch.Config.PlacementScriptlet, batch.Name)
+	// Keep the program paired with the batch snapshot across Set and Program.
+	loader := incusScriptlet.NewLoader()
+	err := scriptlet.BatchPlacementSet(loader, batch.Config.PlacementScriptlet, batch.Name)
 	if err != nil {
 		return nil, err
 	}
 
-	rawPlacement, err := scriptlet.BatchPlacementRun(ctx, s.scriptletLoader, instance.ToAPI(), batch.ToAPI(windows), apiNetworks)
+	rawPlacement, err := scriptlet.BatchPlacementRun(ctx, loader, instance.ToAPI(), batch.ToAPI(windows), apiNetworks)
 	if err != nil {
 		return nil, err
 	}
@@ -568,78 +674,307 @@ func (s batchService) DeterminePlacement(ctx context.Context, instance Instance,
 	return batch.GetIncusPlacement(instance, usedNetworks, *rawPlacement)
 }
 
-// ResetBatchByName returns the batch to Defined state, and removes all associated queue entries. Also cleans up target and source concurrency limits.
-func (s batchService) ResetBatchByName(ctx context.Context, name string, queueSvc QueueService, sourceSvc SourceService, targetSvc TargetService, force bool) (*Batch, error) {
-	var batch *Batch
+type batchReader interface {
+	GetByName(context.Context, string) (*Batch, error)
+}
+
+type memberReader interface {
+	GetAllByBatch(context.Context, string) (QueueEntries, error)
+}
+
+func (b Batch) resetError() error {
+	if b.ResetSince.Valid {
+		return fmt.Errorf("Batch %q: run the reset again: %w", b.Name, ErrOperationNotPermitted)
+	}
+
+	return nil
+}
+
+// CheckReset runs in the caller's transaction. A live member owner takes precedence.
+func (b Batch) CheckReset(ctx context.Context, owners *EntryOwners, queue memberReader) error {
+	if !b.ResetSince.Valid || owners == nil {
+		return b.resetError()
+	}
+
+	entries, err := queue.GetAllByBatch(ctx, b.Name)
+	if err != nil {
+		return err
+	}
+
+	for _, q := range entries {
+		err = owners.Busy(q.InstanceUUID)
+		if err != nil {
+			return err
+		}
+	}
+
+	return b.resetError()
+}
+
+func checkBatchReset(ctx context.Context, batches batchReader, name string) error {
+	if batches == nil {
+		return errors.New("Cannot check the batch during reset")
+	}
+
+	b, err := batches.GetByName(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	return b.resetError()
+}
+
+// CheckMutation follows the non-waiting owner check, before any other refusal.
+func (q QueueEntry) CheckMutation(ctx context.Context, batches batchReader) error {
+	err := checkBatchReset(ctx, batches, q.BatchName)
+	if err != nil {
+		return err
+	}
+
+	return q.CheckObligations()
+}
+
+// BatchResets uses the queue's worker lock, cursor store and execution registry.
+type BatchResets struct {
+	queue   queueService
+	batches BatchRepo
+}
+
+func (s queueService) BatchResets(batches BatchRepo) BatchResets {
+	return BatchResets{queue: s, batches: batches}
+}
+
+type BatchReset struct {
+	service BatchResets
+	batch   Batch
+	members []*Cancellation
+}
+
+func (r *BatchReset) Members() []*Cancellation { return slices.Clone(r.members) }
+
+func (r *BatchReset) Release() {
+	for _, c := range r.members {
+		c.Release()
+	}
+}
+
+func (q QueueEntry) ResetDone() bool {
+	return q.MigrationStatus == api.MIGRATIONSTATUS_FINISHED ||
+		(q.MigrationStatus == api.MIGRATIONSTATUS_CANCELED && q.Obligations == 0)
+}
+
+func (q *QueueEntry) oweCleanup(requireWorker bool) {
+	if q.Placement.TargetName != "" {
+		q.Obligations |= CleanupOwed
+		if requireWorker {
+			q.Obligations |= RequireWorkerVolume
+		}
+	}
+}
+
+func (s BatchResets) entries(ctx context.Context, name string) (QueueEntries, error) {
+	entries, err := s.queue.GetAllByBatch(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	slices.SortFunc(entries, func(a, b QueueEntry) int { return cmp.Compare(a.ID, b.ID) })
+	return entries, nil
+}
+
+func sameReset(a, b Batch) bool {
+	return a.ID == b.ID && a.ResetSince.Valid && b.ResetSince.Valid && a.ResetSince.Time.Equal(b.ResetSince.Time)
+}
+
+// Begin returns an empty reset for a defined batch. The caller holds the global writer only here.
+func (s BatchResets) Begin(ctx context.Context, name string, force bool) (*BatchReset, error) {
+	return s.reserve(ctx, name, force, nil)
+}
+
+// A watchdog observation can only finish the same, already settled reset.
+func (s BatchResets) reserve(ctx context.Context, name string, force bool, observed *Batch) (*BatchReset, error) {
+	if transaction.InTransaction(ctx) {
+		return nil, errors.New("Cannot reserve a reset inside a transaction")
+	}
+
+	s.queue.workerLock.Lock()
+	defer s.queue.workerLock.Unlock()
+
+	var owners []*Owner
+	var reset *BatchReset
 	err := transaction.Do(ctx, func(ctx context.Context) error {
-		var err error
-		batch, err = s.repo.GetByName(ctx, name)
+		b, err := s.batches.GetByName(ctx, name)
 		if err != nil {
 			return err
 		}
 
-		// Batch is not started, so nothing to do.
-		if batch.Status == api.BATCHSTATUS_DEFINED {
+		entries, err := s.entries(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		if observed != nil && !sameReset(*b, *observed) {
 			return nil
 		}
 
-		entries, err := queueSvc.GetAllByBatch(ctx, name)
+		ids := make([]uuid.UUID, len(entries))
+		for i, q := range entries {
+			if observed != nil && !q.ResetDone() {
+				return nil
+			}
+
+			ids[i] = q.InstanceUUID
+		}
+
+		owners, err = s.queue.owners.TryAcquireAll(ids, OwnerReset)
 		if err != nil {
 			return err
 		}
 
-		var entriesCommitted bool
 		for _, q := range entries {
-			// Check if there are any committed queue entries that prevent resetting the batch.
-			if q.IsCommitted() {
-				entriesCommitted = true
-				break
+			if q.WorkerRecoverySince.Valid {
+				return fmt.Errorf("The recovery of the worker of instance %q is not finished: %w", q.InstanceUUID, ErrOperationNotPermitted)
+			}
+
+			if b.Status != api.BATCHSTATUS_DEFINED && !force && q.IsCommitted() {
+				return fmt.Errorf("Queue entries have already begun final import or post-migration steps: %w", ErrOperationNotPermitted)
 			}
 		}
 
-		if entriesCommitted && !force {
-			return fmt.Errorf("Queue entries have already begun final import or post-migration steps: %w", ErrOperationNotPermitted)
+		if b.Status == api.BATCHSTATUS_DEFINED {
+			reset = &BatchReset{batch: *b}
+			return nil
 		}
 
-		instances, err := s.instance.GetAllQueued(ctx, entries)
-		if err != nil {
-			return err
-		}
-
-		err = queueSvc.DeleteAllByBatch(ctx, name)
-		if err != nil {
-			return fmt.Errorf("Failed to remove all queue entries for batch %q: %w", name, err)
-		}
-
-		batch.Status = api.BATCHSTATUS_DEFINED
-		batch.StatusMessage = string(api.BATCHSTATUS_DEFINED)
-		batch.StartDate = time.Time{}
-		err = s.repo.Update(ctx, name, *batch)
-		if err != nil {
-			return fmt.Errorf("Failed to reset batch %q: %w", name, err)
-		}
-
-		instMap := make(map[uuid.UUID]Instance, len(entries))
-		for _, inst := range instances {
-			instMap[inst.UUID] = inst
-		}
-
-		for _, q := range entries {
-			if q.MigrationStatus == api.MIGRATIONSTATUS_BACKGROUND_IMPORT || q.MigrationStatus == api.MIGRATIONSTATUS_FINAL_IMPORT {
-				sourceSvc.RemoveActiveImport(instMap[q.InstanceUUID].Source)
-				targetSvc.RemoveActiveImport(q.Placement.TargetName)
+		if !b.ResetSince.Valid {
+			b.ResetSince = sql.NullTime{Time: time.Now().UTC(), Valid: true}
+			err = s.batches.Update(ctx, name, *b)
+			if err != nil {
+				return err
 			}
 
-			if q.MigrationStatus == api.MIGRATIONSTATUS_BACKGROUND_IMPORT {
-				s.RemoveActiveImport(name)
+			for i := range entries {
+				q := &entries[i]
+				if q.MigrationStatus == api.MIGRATIONSTATUS_CANCELED && q.Placement.TargetName != "" {
+					q.oweCleanup(!force)
+					err = s.queue.Update(ctx, q)
+					if err != nil {
+						return err
+					}
+				}
 			}
+		}
+
+		reset = &BatchReset{service: s, batch: *b, members: make([]*Cancellation, len(entries))}
+		for i, q := range entries {
+			c := &Cancellation{s: s.queue, owner: owners[i], entry: q, reset: true, requireWorker: !force}
+			reset.members[i] = c
 		}
 
 		return nil
+	})
+	if err != nil || reset == nil || reset.batch.Status == api.BATCHSTATUS_DEFINED {
+		for _, owner := range owners {
+			s.queue.owners.releaseLocked(owner)
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return reset, nil
+}
+
+// Finish rechecks the entire attempt set before deleting even one row.
+func (r *BatchReset) Finish(ctx context.Context) (*Batch, error) {
+	if r.batch.Status == api.BATCHSTATUS_DEFINED {
+		b := r.batch
+		return &b, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	s := r.service
+	s.queue.workerLock.Lock()
+	defer s.queue.workerLock.Unlock()
+
+	var batch *Batch
+	err := transaction.Do(ctx, func(ctx context.Context) error {
+		name := r.batch.Name
+		var err error
+		batch, err = s.batches.GetByName(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		entries, err := s.entries(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		if !sameReset(*batch, r.batch) || len(entries) != len(r.members) {
+			return ErrOperationNotPermitted
+		}
+
+		for i, q := range entries {
+			c := r.members[i]
+			if !s.queue.owners.Holds(c.owner) || c.owner.ID != q.InstanceUUID || c.entry.ID != q.ID ||
+				c.entry.SecretToken != q.SecretToken || q.WorkerRecoverySince.Valid || !q.ResetDone() {
+				return batch.resetError()
+			}
+		}
+
+		err = s.queue.DeleteAllByBatch(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		batch.Status = api.BATCHSTATUS_DEFINED
+		batch.StatusMessage = string(batch.Status)
+		batch.StartDate = time.Time{}
+		batch.ResetSince = sql.NullTime{}
+		return s.batches.Update(ctx, name, *batch)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return batch, err
+	return batch, nil
+}
+
+func (s BatchResets) Reconcile(ctx context.Context, finished func(*Batch)) error {
+	batches, err := s.batches.GetAll(ctx)
+	if err != nil {
+		return err
+	}
+
+	var pending error
+	for i := range batches {
+		b := &batches[i]
+		if !b.ResetSince.Valid {
+			continue
+		}
+
+		r, err := s.reserve(ctx, b.Name, true, b)
+		if errors.Is(err, ErrEntryBusy) || errors.Is(err, ErrNotFound) {
+			continue
+		}
+
+		if r != nil {
+			var batch *Batch
+			batch, err = r.Finish(ctx)
+			r.Release()
+			if err == nil && batch != nil {
+				finished(batch)
+			}
+		}
+
+		if err != nil {
+			pending = errors.Join(pending, fmt.Errorf("Failed to finish reset of %q: %w", b.Name, err))
+		}
+	}
+
+	return pending
 }

@@ -30,6 +30,6 @@ snapshot:
 changelog:
   disable: true
 release:
-  github:
-    owner: FuturFusion
-    name: migration-manager
+  # Publish a checked RC by hand with scripts/release/publish-release.sh.
+  # See docs/mmv2/RELEASE.md. GoReleaser stays disabled.
+  disable: true

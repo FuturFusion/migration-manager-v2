@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -150,13 +151,31 @@ func (a artifactService) WriteFile(id uuid.UUID, fileName string, reader io.Read
 }
 
 // HasRequiredArtifactsForInstance returns whether the given set of artifacts contains the required subset for the instance.
-func (a artifactService) HasRequiredArtifactsForInstance(artifacts Artifacts, inst Instance) error {
+func (a artifactService) HasRequiredArtifactsForInstance(artifacts Artifacts, inst Instance, diskLibrary api.DiskLibrary) error {
 	osType := inst.GetOSType(true)
+
+	// Only VMware's own library needs the SDK artifact; OpenVDDK is built into the x86_64 worker image.
+	var requiresSDK bool
+	if inst.SourceType == api.SOURCETYPE_VMWARE {
+		err := diskLibrary.Validate()
+		if err != nil {
+			return err
+		}
+
+		requiresSDK = diskLibrary == api.DISKLIBRARY_VMWARE
+		if !requiresSDK && util.MatchArchitecture([]string{"x86_64"}, inst.GetArchitecture()) != nil {
+			return fmt.Errorf("OpenVDDK is unavailable for worker architecture %q", inst.GetArchitecture())
+		}
+	}
 
 	var sdkArtifactExists bool
 	var osArtifactExists bool
 	var driverArtifactExists bool
 	for _, art := range artifacts {
+		if art.Type == api.ARTIFACTTYPE_SDK && !requiresSDK {
+			continue
+		}
+
 		requiredFile, err := art.ToAPI().DefaultArtifactFile()
 		if err != nil {
 			return err
@@ -193,8 +212,8 @@ func (a artifactService) HasRequiredArtifactsForInstance(artifacts Artifacts, in
 	}
 
 	// Validate cases where we expect no artifact.
-	if !sdkArtifactExists && inst.SourceType == api.SOURCETYPE_VMWARE {
-		return fmt.Errorf("Missing required SDK artifact")
+	if !sdkArtifactExists && requiresSDK {
+		return fmt.Errorf("VMware VDDK requires the VMware SDK artifact")
 	}
 
 	if !osArtifactExists && osType == api.OSTYPE_FORTIGATE {
@@ -230,10 +249,21 @@ func (a artifactService) GetFiles(id uuid.UUID) ([]string, error) {
 	return files, nil
 }
 
-// DeleteFile deletes the given artifact file ix it exists.
+// DeleteFile deletes the named artifact entry if it exists.
+// It validates a single path element and lexical containment, without resolving symlinks.
 func (a artifactService) DeleteFile(id uuid.UUID, fileName string) error {
-	filePath := filepath.Join(a.FileDirectory(id), fileName)
-	err := os.RemoveAll(filePath)
+	if fileName == "" || fileName == "." || fileName == ".." || filepath.IsAbs(fileName) || filepath.Base(fileName) != fileName {
+		return NewValidationErrf("Invalid file name %q for artifact %q", fileName, id)
+	}
+
+	dir := a.FileDirectory(id)
+	filePath := filepath.Join(dir, fileName)
+	rel, err := filepath.Rel(dir, filePath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return NewValidationErrf("File %q is outside the directory of artifact %q", fileName, id)
+	}
+
+	err = os.RemoveAll(filePath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("Failed to remove file %q from artifact %q: %w", fileName, id, err)
 	}

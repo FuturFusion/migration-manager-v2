@@ -3,11 +3,16 @@ package api
 import (
 	"bytes"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,10 +22,63 @@ import (
 
 	"github.com/FuturFusion/migration-manager/cmd/migration-managerd/internal/listener"
 	"github.com/FuturFusion/migration-manager/internal/acme"
+	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/server/auth/oidc"
 	"github.com/FuturFusion/migration-manager/internal/testcert"
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
+
+func TestSystemRestoreAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  api.MigrationStatusType
+		mask    int
+		claimed bool
+		want    string
+	}{
+		{"canceled cleanup", api.MIGRATIONSTATUS_CANCELED, migration.CleanupOwed, false, migration.PendingCancellation},
+		{"canceled volume", api.MIGRATIONSTATUS_CANCELED, migration.RequireWorkerVolume, false, migration.PendingCancellation},
+		{"canceled restore", api.MIGRATIONSTATUS_CANCELED, migration.RestoreOwed, false, migration.PendingCancellation},
+		{"error restore", api.MIGRATIONSTATUS_ERROR, migration.RestoreOwed, false, migration.SourceRecoveryPending},
+		{"error recovery", api.MIGRATIONSTATUS_ERROR, 0, true, migration.SourceRecoveryPending},
+		{"finished cleanup", api.MIGRATIONSTATUS_FINISHED, migration.CleanupOwed, false, migration.PendingCancellation},
+		{"finished recovery", api.MIGRATIONSTATUS_FINISHED, 0, true, migration.SourceRecoveryPending},
+		{"clean", api.MIGRATIONSTATUS_CANCELED, 0, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchdogFixture(t)
+			t.Cleanup(func() { require.NoError(t, f.d.db.Close()) })
+			f.d.os.CacheDir = t.TempDir()
+			f.closePair(t, api.MIGRATIONSTATUS_FINISHED, api.MIGRATIONSTATUS_ERROR)
+			f.setEntry(t, f.vm3, tc.status, migration.IMPORTSTAGE_COMPLETE, false)
+			q := f.entry(t, f.vm3)
+			q.Obligations = tc.mask
+			q.WorkerRecoverySince = sql.NullTime{Time: time.Now().UTC(), Valid: tc.claimed}
+			require.NoError(t, f.d.queue.Update(t.Context(), q))
+
+			const body = "test backup"
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/1.0/system/:restore", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/gzip")
+			rec := httptest.NewRecorder()
+			resp := systemRestorePostWithRestart(f.d, req, func() error { return nil })
+			require.NoError(t, resp.Render(rec))
+
+			path := filepath.Join(f.d.os.CacheDir, "backup.tar.gz")
+			if tc.want != "" {
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), f.vm3.String())
+				require.Contains(t, rec.Body.String(), tc.want)
+				require.NoFileExists(t, path)
+				return
+			}
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, body, string(data))
+		})
+	}
+}
 
 func TestCertificateUpdate(t *testing.T) {
 	certPEM, keyPEM, err := incusTLS.GenerateMemCert(false, false)
@@ -84,6 +142,9 @@ func TestCertificateUpdate(t *testing.T) {
 }
 
 func TestSecurityUpdate(t *testing.T) {
+	// Its cases bind the default port 6443 too (#554).
+	lockNetworkTest(t)
+
 	cases := []struct {
 		name       string
 		initConfig api.SystemConfig
@@ -114,19 +175,28 @@ func TestSecurityUpdate(t *testing.T) {
 			config: api.SystemSecurity{
 				TrustedTLSClientCertFingerprints: []string{"a", "b", "c"},
 				TrustedHTTPSProxies:              []string{"10.0.0.101", "10.0.0.102"},
-				OIDC:                             api.SystemSecurityOIDC{Issuer: "test", ClientID: "testID"},
+				OIDC:                             api.SystemSecurityOIDC{Issuer: "test", ClientID: "testID", Audience: "mm-api"},
 				OpenFGA:                          api.SystemSecurityOpenFGA{APIURL: "https://example.com", APIToken: "token", StoreID: "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"},
 			},
 			wantConfig: api.SystemSecurity{
 				TrustedTLSClientCertFingerprints: []string{"a", "b", "c"},
 				TrustedHTTPSProxies:              []string{"10.0.0.101", "10.0.0.102"},
-				OIDC:                             api.SystemSecurityOIDC{Issuer: "test", ClientID: "testID"},
+				OIDC:                             api.SystemSecurityOIDC{Issuer: "test", ClientID: "testID", Audience: "mm-api"},
 				OpenFGA:                          api.SystemSecurityOpenFGA{APIURL: "https://example.com", APIToken: "token", StoreID: "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"},
 				ACME:                             acme.SetACMEDefaults(api.SystemSecurityACME{}),
 			},
 			changedOIDC:    true,
 			changedOpenFGA: true,
 			wantHTTPStatus: http.StatusOK,
+		},
+		{
+			name: "error - OIDC without audience",
+			config: api.SystemSecurity{
+				TrustedTLSClientCertFingerprints: []string{"a", "b", "c"},
+				OIDC:                             api.SystemSecurityOIDC{Issuer: "test", ClientID: "testID"},
+				OpenFGA:                          api.SystemSecurityOpenFGA{APIURL: "https://example.com", APIToken: "token", StoreID: "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"},
+			},
+			wantHTTPStatus: http.StatusInternalServerError,
 		},
 		{
 			name:           "success - add first trusted fingerprint",
@@ -299,6 +369,9 @@ func testTrustedCertificate() api.Certificate {
 }
 
 func TestNetworkUpdate(t *testing.T) {
+	// The default-port cases bind 6443, which one host gives to one test run at a time (#554).
+	lockNetworkTest(t)
+
 	cases := []struct {
 		name       string
 		initConfig api.SystemNetwork
@@ -358,9 +431,9 @@ func TestNetworkUpdate(t *testing.T) {
 		},
 		{
 			name:           "success - change listener",
-			initConfig:     api.SystemNetwork{Address: "[::]:9999", WorkerEndpoint: "https://10.10.10.10:7777"},
-			config:         api.SystemNetwork{Address: "[::]:6444", WorkerEndpoint: "https://11.11.11.11:7777"},
-			wantConfig:     api.SystemNetwork{Address: "[::]:6444", WorkerEndpoint: "https://11.11.11.11:7777"},
+			initConfig:     api.SystemNetwork{Address: "[::]:INIT", WorkerEndpoint: "https://10.10.10.10:7777"},
+			config:         api.SystemNetwork{Address: "[::]:NEW", WorkerEndpoint: "https://11.11.11.11:7777"},
+			wantConfig:     api.SystemNetwork{Address: "[::]:NEW", WorkerEndpoint: "https://11.11.11.11:7777"},
 			wantHTTPStatus: http.StatusOK,
 		},
 		{
@@ -386,16 +459,16 @@ func TestNetworkUpdate(t *testing.T) {
 		},
 		{
 			name:           "error - cannot disable listener",
-			initConfig:     api.SystemNetwork{Address: "[::]:9999", WorkerEndpoint: "https://10.10.10.10:7777"},
+			initConfig:     api.SystemNetwork{Address: "[::]:INIT", WorkerEndpoint: "https://10.10.10.10:7777"},
 			config:         api.SystemNetwork{WorkerEndpoint: "https://11.11.11.11:7777"},
-			wantConfig:     api.SystemNetwork{Address: "[::]:9999", WorkerEndpoint: "https://10.10.10.10:7777"},
+			wantConfig:     api.SystemNetwork{Address: "[::]:INIT", WorkerEndpoint: "https://10.10.10.10:7777"},
 			wantHTTPStatus: http.StatusInternalServerError,
 		},
 		{
 			name:           "error - invalid address - keeps old address",
-			initConfig:     api.SystemNetwork{Address: "[::]:6443", WorkerEndpoint: "https://10.10.10.10:7777"},
+			initConfig:     api.SystemNetwork{Address: "[::]:INIT", WorkerEndpoint: "https://10.10.10.10:7777"},
 			config:         api.SystemNetwork{Address: "a.b.c.d:6443", WorkerEndpoint: "https://11.11.11.11:7777"},
-			wantConfig:     api.SystemNetwork{Address: "[::]:6443", WorkerEndpoint: "https://10.10.10.10:7777"},
+			wantConfig:     api.SystemNetwork{Address: "[::]:INIT", WorkerEndpoint: "https://10.10.10.10:7777"},
 			wantHTTPStatus: http.StatusInternalServerError,
 		},
 		{
@@ -428,8 +501,32 @@ func TestNetworkUpdate(t *testing.T) {
 			daemon := daemonSetup(t)
 			client, srvURL := startTestDaemon(t, daemon, []APIEndpoint{systemNetworkCmd}, nil)
 
+			// INIT is the port of the initial listener and NEW a free port for the request: no fixed port besides the
+			// default one.
+			var initListener net.Listener
+			if strings.Contains(tc.initConfig.Address, "INIT") {
+				var err error
+				initListener, err = net.Listen("tcp", "[::]:0")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = initListener.Close() })
+				port := strconv.Itoa(initListener.Addr().(*net.TCPAddr).Port)
+				tc.initConfig.Address = strings.ReplaceAll(tc.initConfig.Address, "INIT", port)
+				tc.wantConfig.Address = strings.ReplaceAll(tc.wantConfig.Address, "INIT", port)
+			}
+
+			if strings.Contains(tc.config.Address, "NEW") {
+				probe, err := net.Listen("tcp", "[::]:0")
+				require.NoError(t, err)
+				port := strconv.Itoa(probe.Addr().(*net.TCPAddr).Port)
+				require.NoError(t, probe.Close())
+				tc.config.Address = strings.ReplaceAll(tc.config.Address, "NEW", port)
+				tc.wantConfig.Address = strings.ReplaceAll(tc.wantConfig.Address, "NEW", port)
+			}
+
 			daemon.config.Network = tc.initConfig
-			if daemon.config.Network.Address != "" {
+			if initListener != nil {
+				daemon.listener = initListener
+			} else if daemon.config.Network.Address != "" {
 				tcpListener, err := net.Listen("tcp", daemon.config.Network.Address)
 				require.NoError(t, err)
 				daemon.listener = tcpListener

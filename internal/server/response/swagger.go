@@ -21,6 +21,29 @@ type swaggerEmptySyncResponse struct {
 	}
 }
 
+// Sync response with empty metadata on completion or a settling state and message
+//
+// swagger:response RestoreResponse
+type swaggerRestoreResponse struct {
+	// in: body
+	Body struct {
+		// Example: sync
+		Type string `json:"type"`
+
+		// Example: Success
+		Status string `json:"status"`
+
+		// Example: 200
+		StatusCode int `json:"status_code"`
+
+		Metadata struct {
+			// Example: settling
+			State   string `json:"state"`
+			Message string `json:"message"`
+		} `json:"metadata"`
+	}
+}
+
 // Bad Request
 //
 // swagger:response BadRequest

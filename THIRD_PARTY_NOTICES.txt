@@ -1,0 +1,26 @@
+Third-party software distributed with Migration Manager
+
+This file lists third-party software that the build adds to a Migration Manager
+artifact without its source code being part of this repository.
+
+------------------------------------------------------------------------
+OpenVDDK runtime kit 0.7.6 (commit bbfde2bf3776)
+
+Shipped in:   the worker image, at /usr/lib/openvddk/0.7.6 (x86-64 only)
+Source:       https://github.com/openvddk/openvddk
+Download:     https://github.com/openvddk/openvddk/releases/download/v0.7.6/openvddk-runtime-0.7.6-bbfde2bf3776.tar.gz
+Vendored at:  worker/vendor/openvddk/openvddk-runtime-0.7.6-bbfde2bf3776.tar.gz
+Archive SHA-256: 3d840e6c326c9e9f7051be5b19a86ec593f5589d7b9286e55f8f936059a5e448
+Library SHA-256: 0ee1984a15adf9c8935612467928aec699f98f44fb3e3fc1e2effbf91ffd514f (lib/libvixDiskLib.so.8.0.3)
+License:      Apache License, Version 2.0
+
+The kit is shipped unmodified. Its LICENSE, NOTICE, THIRD-PARTY-NOTICES
+(the Go modules compiled into it and their licences) and SBOM.spdx.json are
+installed next to the library in the worker image. The worker image build
+(worker/mkosi.conf.d/12-openvddk.sh) verifies the archive checksum before it
+extracts the kit into the image, and the kit's own checksums right after the
+extraction.
+
+VMware, vSphere, vCenter, ESXi and VDDK are trademarks of Broadcom Inc. or its
+subsidiaries. OpenVDDK is independent and is not affiliated with or endorsed by
+Broadcom Inc. or its subsidiaries.

@@ -6,6 +6,7 @@ package migration_test
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/shared/api"
@@ -22,17 +23,44 @@ var _ migration.QueueService = &QueueServiceMock{}
 //
 //		// make and configure a mocked migration.QueueService
 //		mockedQueueService := &QueueServiceMock{
+//			AcquireEntriesFunc: func(ctx context.Context, kind migration.OwnerKind, ids ...uuid.UUID) ([]*migration.Owner, error) {
+//				panic("mock out the AcquireEntries method")
+//			},
+//			ApplyRetryFunc: func(ctx context.Context, plan *migration.RetryPlan, networkSvc migration.NetworkService) (*migration.QueueEntry, error) {
+//				panic("mock out the ApplyRetry method")
+//			},
+//			BeginCancellationFunc: func(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Cancellation, error) {
+//				panic("mock out the BeginCancellation method")
+//			},
+//			BeginWorkerPollFunc: func(ctx context.Context, id uuid.UUID) (migration.WorkerPoll, error) {
+//				panic("mock out the BeginWorkerPoll method")
+//			},
 //			CancelByUUIDFunc: func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, bool, error) {
 //				panic("mock out the CancelByUUID method")
 //			},
+//			CheckWorkerLoginFunc: func(ctx context.Context, id uuid.UUID, req api.WorkerLoginRequest, decide func(migration.WorkerLoginState) error) error {
+//				panic("mock out the CheckWorkerLogin method")
+//			},
+//			CompleteErrorRestoreFunc: func(ctx context.Context, owner *migration.Owner, observed migration.QueueEntry) error {
+//				panic("mock out the CompleteErrorRestore method")
+//			},
 //			CreateEntryFunc: func(ctx context.Context, queue migration.QueueEntry) (migration.QueueEntry, error) {
 //				panic("mock out the CreateEntry method")
+//			},
+//			CreationHoldSnapshotFunc: func() migration.CreationHoldSnapshot {
+//				panic("mock out the CreationHoldSnapshot method")
 //			},
 //			DeleteAllByBatchFunc: func(ctx context.Context, batch string) error {
 //				panic("mock out the DeleteAllByBatch method")
 //			},
 //			DeleteByUUIDFunc: func(ctx context.Context, id uuid.UUID) error {
 //				panic("mock out the DeleteByUUID method")
+//			},
+//			EntryBusyFunc: func(id uuid.UUID) error {
+//				panic("mock out the EntryBusy method")
+//			},
+//			FinishCreationPassFunc: func(generation int64, holds []migration.Waiter)  {
+//				panic("mock out the FinishCreationPass method")
 //			},
 //			GetAllFunc: func(ctx context.Context) (migration.QueueEntries, error) {
 //				panic("mock out the GetAll method")
@@ -55,14 +83,44 @@ var _ migration.QueueService = &QueueServiceMock{}
 //			GetNextWindowFunc: func(ctx context.Context, q migration.QueueEntry) (*migration.Window, error) {
 //				panic("mock out the GetNextWindow method")
 //			},
-//			NewWorkerCommandByInstanceUUIDFunc: func(ctx context.Context, id uuid.UUID) (migration.WorkerCommand, error) {
-//				panic("mock out the NewWorkerCommandByInstanceUUID method")
+//			GetNextWindowConfiguredFunc: func(ctx context.Context, q migration.QueueEntry) (*migration.Window, bool, error) {
+//				panic("mock out the GetNextWindowConfigured method")
+//			},
+//			KeepWaiterFunc: func(ctx context.Context, id uuid.UUID, visit migration.WorkerVisit, seq int64) (migration.HostDecision, error) {
+//				panic("mock out the KeepWaiter method")
+//			},
+//			NewCreationForecastFunc: func(ctx context.Context) (*migration.CreationForecast, error) {
+//				panic("mock out the NewCreationForecast method")
+//			},
+//			ParkingFunc: func() *migration.WorkerParking {
+//				panic("mock out the Parking method")
+//			},
+//			PrepareRetryFunc: func(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.RetryPlan, error) {
+//				panic("mock out the PrepareRetry method")
+//			},
+//			PreviewHostAdmissionFunc: func(ctx context.Context, id uuid.UUID) (migration.HostDecision, error) {
+//				panic("mock out the PreviewHostAdmission method")
 //			},
 //			ProcessWorkerUpdateFunc: func(ctx context.Context, id uuid.UUID, workerResp api.WorkerResponse) (migration.QueueEntry, error) {
 //				panic("mock out the ProcessWorkerUpdate method")
 //			},
+//			ReleaseEntriesFunc: func(owners []*migration.Owner)  {
+//				panic("mock out the ReleaseEntries method")
+//			},
+//			ReleaseInstanceFunc: func(owner *migration.Owner)  {
+//				panic("mock out the ReleaseInstance method")
+//			},
+//			ReserveInstanceFunc: func(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Owner, error) {
+//				panic("mock out the ReserveInstance method")
+//			},
 //			RetryByUUIDFunc: func(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.QueueEntry, error) {
 //				panic("mock out the RetryByUUID method")
+//			},
+//			RevokeWorkerExecutionFunc: func(id uuid.UUID)  {
+//				panic("mock out the RevokeWorkerExecution method")
+//			},
+//			SetRankedDispatchFunc: func(enabled bool)  {
+//				panic("mock out the SetRankedDispatch method")
 //			},
 //			UpdateFunc: func(ctx context.Context, entry *migration.QueueEntry) error {
 //				panic("mock out the Update method")
@@ -70,8 +128,14 @@ var _ migration.QueueService = &QueueServiceMock{}
 //			UpdatePlacementByUUIDFunc: func(ctx context.Context, id uuid.UUID, placement api.Placement) (*migration.QueueEntry, error) {
 //				panic("mock out the UpdatePlacementByUUID method")
 //			},
+//			UpdateSourceHostsFunc: func(ctx context.Context, hosts map[uuid.UUID]string, readAt time.Time) error {
+//				panic("mock out the UpdateSourceHosts method")
+//			},
 //			UpdateStatusByUUIDFunc: func(ctx context.Context, id uuid.UUID, status api.MigrationStatusType, statusMessage string, importStage migration.ImportStage, windowID *string) (*migration.QueueEntry, error) {
 //				panic("mock out the UpdateStatusByUUID method")
+//			},
+//			WatchdogFunc: func(observed migration.QueueEntry) *migration.Watchdog {
+//				panic("mock out the Watchdog method")
 //			},
 //		}
 //
@@ -80,17 +144,44 @@ var _ migration.QueueService = &QueueServiceMock{}
 //
 //	}
 type QueueServiceMock struct {
+	// AcquireEntriesFunc mocks the AcquireEntries method.
+	AcquireEntriesFunc func(ctx context.Context, kind migration.OwnerKind, ids ...uuid.UUID) ([]*migration.Owner, error)
+
+	// ApplyRetryFunc mocks the ApplyRetry method.
+	ApplyRetryFunc func(ctx context.Context, plan *migration.RetryPlan, networkSvc migration.NetworkService) (*migration.QueueEntry, error)
+
+	// BeginCancellationFunc mocks the BeginCancellation method.
+	BeginCancellationFunc func(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Cancellation, error)
+
+	// BeginWorkerPollFunc mocks the BeginWorkerPoll method.
+	BeginWorkerPollFunc func(ctx context.Context, id uuid.UUID) (migration.WorkerPoll, error)
+
 	// CancelByUUIDFunc mocks the CancelByUUID method.
 	CancelByUUIDFunc func(ctx context.Context, id uuid.UUID) (*migration.QueueEntry, bool, error)
 
+	// CheckWorkerLoginFunc mocks the CheckWorkerLogin method.
+	CheckWorkerLoginFunc func(ctx context.Context, id uuid.UUID, req api.WorkerLoginRequest, decide func(migration.WorkerLoginState) error) error
+
+	// CompleteErrorRestoreFunc mocks the CompleteErrorRestore method.
+	CompleteErrorRestoreFunc func(ctx context.Context, owner *migration.Owner, observed migration.QueueEntry) error
+
 	// CreateEntryFunc mocks the CreateEntry method.
 	CreateEntryFunc func(ctx context.Context, queue migration.QueueEntry) (migration.QueueEntry, error)
+
+	// CreationHoldSnapshotFunc mocks the CreationHoldSnapshot method.
+	CreationHoldSnapshotFunc func() migration.CreationHoldSnapshot
 
 	// DeleteAllByBatchFunc mocks the DeleteAllByBatch method.
 	DeleteAllByBatchFunc func(ctx context.Context, batch string) error
 
 	// DeleteByUUIDFunc mocks the DeleteByUUID method.
 	DeleteByUUIDFunc func(ctx context.Context, id uuid.UUID) error
+
+	// EntryBusyFunc mocks the EntryBusy method.
+	EntryBusyFunc func(id uuid.UUID) error
+
+	// FinishCreationPassFunc mocks the FinishCreationPass method.
+	FinishCreationPassFunc func(generation int64, holds []migration.Waiter)
 
 	// GetAllFunc mocks the GetAll method.
 	GetAllFunc func(ctx context.Context) (migration.QueueEntries, error)
@@ -113,14 +204,44 @@ type QueueServiceMock struct {
 	// GetNextWindowFunc mocks the GetNextWindow method.
 	GetNextWindowFunc func(ctx context.Context, q migration.QueueEntry) (*migration.Window, error)
 
-	// NewWorkerCommandByInstanceUUIDFunc mocks the NewWorkerCommandByInstanceUUID method.
-	NewWorkerCommandByInstanceUUIDFunc func(ctx context.Context, id uuid.UUID) (migration.WorkerCommand, error)
+	// GetNextWindowConfiguredFunc mocks the GetNextWindowConfigured method.
+	GetNextWindowConfiguredFunc func(ctx context.Context, q migration.QueueEntry) (*migration.Window, bool, error)
+
+	// KeepWaiterFunc mocks the KeepWaiter method.
+	KeepWaiterFunc func(ctx context.Context, id uuid.UUID, visit migration.WorkerVisit, seq int64) (migration.HostDecision, error)
+
+	// NewCreationForecastFunc mocks the NewCreationForecast method.
+	NewCreationForecastFunc func(ctx context.Context) (*migration.CreationForecast, error)
+
+	// ParkingFunc mocks the Parking method.
+	ParkingFunc func() *migration.WorkerParking
+
+	// PrepareRetryFunc mocks the PrepareRetry method.
+	PrepareRetryFunc func(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.RetryPlan, error)
+
+	// PreviewHostAdmissionFunc mocks the PreviewHostAdmission method.
+	PreviewHostAdmissionFunc func(ctx context.Context, id uuid.UUID) (migration.HostDecision, error)
 
 	// ProcessWorkerUpdateFunc mocks the ProcessWorkerUpdate method.
 	ProcessWorkerUpdateFunc func(ctx context.Context, id uuid.UUID, workerResp api.WorkerResponse) (migration.QueueEntry, error)
 
+	// ReleaseEntriesFunc mocks the ReleaseEntries method.
+	ReleaseEntriesFunc func(owners []*migration.Owner)
+
+	// ReleaseInstanceFunc mocks the ReleaseInstance method.
+	ReleaseInstanceFunc func(owner *migration.Owner)
+
+	// ReserveInstanceFunc mocks the ReserveInstance method.
+	ReserveInstanceFunc func(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Owner, error)
+
 	// RetryByUUIDFunc mocks the RetryByUUID method.
 	RetryByUUIDFunc func(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.QueueEntry, error)
+
+	// RevokeWorkerExecutionFunc mocks the RevokeWorkerExecution method.
+	RevokeWorkerExecutionFunc func(id uuid.UUID)
+
+	// SetRankedDispatchFunc mocks the SetRankedDispatch method.
+	SetRankedDispatchFunc func(enabled bool)
 
 	// UpdateFunc mocks the Update method.
 	UpdateFunc func(ctx context.Context, entry *migration.QueueEntry) error
@@ -128,11 +249,51 @@ type QueueServiceMock struct {
 	// UpdatePlacementByUUIDFunc mocks the UpdatePlacementByUUID method.
 	UpdatePlacementByUUIDFunc func(ctx context.Context, id uuid.UUID, placement api.Placement) (*migration.QueueEntry, error)
 
+	// UpdateSourceHostsFunc mocks the UpdateSourceHosts method.
+	UpdateSourceHostsFunc func(ctx context.Context, hosts map[uuid.UUID]string, readAt time.Time) error
+
 	// UpdateStatusByUUIDFunc mocks the UpdateStatusByUUID method.
 	UpdateStatusByUUIDFunc func(ctx context.Context, id uuid.UUID, status api.MigrationStatusType, statusMessage string, importStage migration.ImportStage, windowID *string) (*migration.QueueEntry, error)
 
+	// WatchdogFunc mocks the Watchdog method.
+	WatchdogFunc func(observed migration.QueueEntry) *migration.Watchdog
+
 	// calls tracks calls to the methods.
 	calls struct {
+		// AcquireEntries holds details about calls to the AcquireEntries method.
+		AcquireEntries []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Kind is the kind argument value.
+			Kind migration.OwnerKind
+			// Ids is the ids argument value.
+			Ids []uuid.UUID
+		}
+		// ApplyRetry holds details about calls to the ApplyRetry method.
+		ApplyRetry []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Plan is the plan argument value.
+			Plan *migration.RetryPlan
+			// NetworkSvc is the networkSvc argument value.
+			NetworkSvc migration.NetworkService
+		}
+		// BeginCancellation holds details about calls to the BeginCancellation method.
+		BeginCancellation []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+			// Kind is the kind argument value.
+			Kind migration.OwnerKind
+		}
+		// BeginWorkerPoll holds details about calls to the BeginWorkerPoll method.
+		BeginWorkerPoll []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+		}
 		// CancelByUUID holds details about calls to the CancelByUUID method.
 		CancelByUUID []struct {
 			// Ctx is the ctx argument value.
@@ -140,12 +301,35 @@ type QueueServiceMock struct {
 			// ID is the id argument value.
 			ID uuid.UUID
 		}
+		// CheckWorkerLogin holds details about calls to the CheckWorkerLogin method.
+		CheckWorkerLogin []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+			// Req is the req argument value.
+			Req api.WorkerLoginRequest
+			// Decide is the decide argument value.
+			Decide func(migration.WorkerLoginState) error
+		}
+		// CompleteErrorRestore holds details about calls to the CompleteErrorRestore method.
+		CompleteErrorRestore []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Owner is the owner argument value.
+			Owner *migration.Owner
+			// Observed is the observed argument value.
+			Observed migration.QueueEntry
+		}
 		// CreateEntry holds details about calls to the CreateEntry method.
 		CreateEntry []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 			// Queue is the queue argument value.
 			Queue migration.QueueEntry
+		}
+		// CreationHoldSnapshot holds details about calls to the CreationHoldSnapshot method.
+		CreationHoldSnapshot []struct {
 		}
 		// DeleteAllByBatch holds details about calls to the DeleteAllByBatch method.
 		DeleteAllByBatch []struct {
@@ -160,6 +344,18 @@ type QueueServiceMock struct {
 			Ctx context.Context
 			// ID is the id argument value.
 			ID uuid.UUID
+		}
+		// EntryBusy holds details about calls to the EntryBusy method.
+		EntryBusy []struct {
+			// ID is the id argument value.
+			ID uuid.UUID
+		}
+		// FinishCreationPass holds details about calls to the FinishCreationPass method.
+		FinishCreationPass []struct {
+			// Generation is the generation argument value.
+			Generation int64
+			// Holds is the holds argument value.
+			Holds []migration.Waiter
 		}
 		// GetAll holds details about calls to the GetAll method.
 		GetAll []struct {
@@ -212,8 +408,43 @@ type QueueServiceMock struct {
 			// Q is the q argument value.
 			Q migration.QueueEntry
 		}
-		// NewWorkerCommandByInstanceUUID holds details about calls to the NewWorkerCommandByInstanceUUID method.
-		NewWorkerCommandByInstanceUUID []struct {
+		// GetNextWindowConfigured holds details about calls to the GetNextWindowConfigured method.
+		GetNextWindowConfigured []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Q is the q argument value.
+			Q migration.QueueEntry
+		}
+		// KeepWaiter holds details about calls to the KeepWaiter method.
+		KeepWaiter []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+			// Visit is the visit argument value.
+			Visit migration.WorkerVisit
+			// Seq is the seq argument value.
+			Seq int64
+		}
+		// NewCreationForecast holds details about calls to the NewCreationForecast method.
+		NewCreationForecast []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+		}
+		// Parking holds details about calls to the Parking method.
+		Parking []struct {
+		}
+		// PrepareRetry holds details about calls to the PrepareRetry method.
+		PrepareRetry []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+			// NetworkSvc is the networkSvc argument value.
+			NetworkSvc migration.NetworkService
+		}
+		// PreviewHostAdmission holds details about calls to the PreviewHostAdmission method.
+		PreviewHostAdmission []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 			// ID is the id argument value.
@@ -228,6 +459,25 @@ type QueueServiceMock struct {
 			// WorkerResp is the workerResp argument value.
 			WorkerResp api.WorkerResponse
 		}
+		// ReleaseEntries holds details about calls to the ReleaseEntries method.
+		ReleaseEntries []struct {
+			// Owners is the owners argument value.
+			Owners []*migration.Owner
+		}
+		// ReleaseInstance holds details about calls to the ReleaseInstance method.
+		ReleaseInstance []struct {
+			// Owner is the owner argument value.
+			Owner *migration.Owner
+		}
+		// ReserveInstance holds details about calls to the ReserveInstance method.
+		ReserveInstance []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// ID is the id argument value.
+			ID uuid.UUID
+			// Kind is the kind argument value.
+			Kind migration.OwnerKind
+		}
 		// RetryByUUID holds details about calls to the RetryByUUID method.
 		RetryByUUID []struct {
 			// Ctx is the ctx argument value.
@@ -236,6 +486,16 @@ type QueueServiceMock struct {
 			ID uuid.UUID
 			// NetworkSvc is the networkSvc argument value.
 			NetworkSvc migration.NetworkService
+		}
+		// RevokeWorkerExecution holds details about calls to the RevokeWorkerExecution method.
+		RevokeWorkerExecution []struct {
+			// ID is the id argument value.
+			ID uuid.UUID
+		}
+		// SetRankedDispatch holds details about calls to the SetRankedDispatch method.
+		SetRankedDispatch []struct {
+			// Enabled is the enabled argument value.
+			Enabled bool
 		}
 		// Update holds details about calls to the Update method.
 		Update []struct {
@@ -253,6 +513,15 @@ type QueueServiceMock struct {
 			// Placement is the placement argument value.
 			Placement api.Placement
 		}
+		// UpdateSourceHosts holds details about calls to the UpdateSourceHosts method.
+		UpdateSourceHosts []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Hosts is the hosts argument value.
+			Hosts map[uuid.UUID]string
+			// ReadAt is the readAt argument value.
+			ReadAt time.Time
+		}
 		// UpdateStatusByUUID holds details about calls to the UpdateStatusByUUID method.
 		UpdateStatusByUUID []struct {
 			// Ctx is the ctx argument value.
@@ -268,24 +537,206 @@ type QueueServiceMock struct {
 			// WindowID is the windowID argument value.
 			WindowID *string
 		}
+		// Watchdog holds details about calls to the Watchdog method.
+		Watchdog []struct {
+			// Observed is the observed argument value.
+			Observed migration.QueueEntry
+		}
 	}
-	lockCancelByUUID                   sync.RWMutex
-	lockCreateEntry                    sync.RWMutex
-	lockDeleteAllByBatch               sync.RWMutex
-	lockDeleteByUUID                   sync.RWMutex
-	lockGetAll                         sync.RWMutex
-	lockGetAllByBatch                  sync.RWMutex
-	lockGetAllByBatchAndState          sync.RWMutex
-	lockGetAllByState                  sync.RWMutex
-	lockGetAllNeedingImport            sync.RWMutex
-	lockGetByInstanceUUID              sync.RWMutex
-	lockGetNextWindow                  sync.RWMutex
-	lockNewWorkerCommandByInstanceUUID sync.RWMutex
-	lockProcessWorkerUpdate            sync.RWMutex
-	lockRetryByUUID                    sync.RWMutex
-	lockUpdate                         sync.RWMutex
-	lockUpdatePlacementByUUID          sync.RWMutex
-	lockUpdateStatusByUUID             sync.RWMutex
+	lockAcquireEntries          sync.RWMutex
+	lockApplyRetry              sync.RWMutex
+	lockBeginCancellation       sync.RWMutex
+	lockBeginWorkerPoll         sync.RWMutex
+	lockCancelByUUID            sync.RWMutex
+	lockCheckWorkerLogin        sync.RWMutex
+	lockCompleteErrorRestore    sync.RWMutex
+	lockCreateEntry             sync.RWMutex
+	lockCreationHoldSnapshot    sync.RWMutex
+	lockDeleteAllByBatch        sync.RWMutex
+	lockDeleteByUUID            sync.RWMutex
+	lockEntryBusy               sync.RWMutex
+	lockFinishCreationPass      sync.RWMutex
+	lockGetAll                  sync.RWMutex
+	lockGetAllByBatch           sync.RWMutex
+	lockGetAllByBatchAndState   sync.RWMutex
+	lockGetAllByState           sync.RWMutex
+	lockGetAllNeedingImport     sync.RWMutex
+	lockGetByInstanceUUID       sync.RWMutex
+	lockGetNextWindow           sync.RWMutex
+	lockGetNextWindowConfigured sync.RWMutex
+	lockKeepWaiter              sync.RWMutex
+	lockNewCreationForecast     sync.RWMutex
+	lockParking                 sync.RWMutex
+	lockPrepareRetry            sync.RWMutex
+	lockPreviewHostAdmission    sync.RWMutex
+	lockProcessWorkerUpdate     sync.RWMutex
+	lockReleaseEntries          sync.RWMutex
+	lockReleaseInstance         sync.RWMutex
+	lockReserveInstance         sync.RWMutex
+	lockRetryByUUID             sync.RWMutex
+	lockRevokeWorkerExecution   sync.RWMutex
+	lockSetRankedDispatch       sync.RWMutex
+	lockUpdate                  sync.RWMutex
+	lockUpdatePlacementByUUID   sync.RWMutex
+	lockUpdateSourceHosts       sync.RWMutex
+	lockUpdateStatusByUUID      sync.RWMutex
+	lockWatchdog                sync.RWMutex
+}
+
+// AcquireEntries calls AcquireEntriesFunc.
+func (mock *QueueServiceMock) AcquireEntries(ctx context.Context, kind migration.OwnerKind, ids ...uuid.UUID) ([]*migration.Owner, error) {
+	if mock.AcquireEntriesFunc == nil {
+		panic("QueueServiceMock.AcquireEntriesFunc: method is nil but QueueService.AcquireEntries was just called")
+	}
+	callInfo := struct {
+		Ctx  context.Context
+		Kind migration.OwnerKind
+		Ids  []uuid.UUID
+	}{
+		Ctx:  ctx,
+		Kind: kind,
+		Ids:  ids,
+	}
+	mock.lockAcquireEntries.Lock()
+	mock.calls.AcquireEntries = append(mock.calls.AcquireEntries, callInfo)
+	mock.lockAcquireEntries.Unlock()
+	return mock.AcquireEntriesFunc(ctx, kind, ids...)
+}
+
+// AcquireEntriesCalls gets all the calls that were made to AcquireEntries.
+// Check the length with:
+//
+//	len(mockedQueueService.AcquireEntriesCalls())
+func (mock *QueueServiceMock) AcquireEntriesCalls() []struct {
+	Ctx  context.Context
+	Kind migration.OwnerKind
+	Ids  []uuid.UUID
+} {
+	var calls []struct {
+		Ctx  context.Context
+		Kind migration.OwnerKind
+		Ids  []uuid.UUID
+	}
+	mock.lockAcquireEntries.RLock()
+	calls = mock.calls.AcquireEntries
+	mock.lockAcquireEntries.RUnlock()
+	return calls
+}
+
+// ApplyRetry calls ApplyRetryFunc.
+func (mock *QueueServiceMock) ApplyRetry(ctx context.Context, plan *migration.RetryPlan, networkSvc migration.NetworkService) (*migration.QueueEntry, error) {
+	if mock.ApplyRetryFunc == nil {
+		panic("QueueServiceMock.ApplyRetryFunc: method is nil but QueueService.ApplyRetry was just called")
+	}
+	callInfo := struct {
+		Ctx        context.Context
+		Plan       *migration.RetryPlan
+		NetworkSvc migration.NetworkService
+	}{
+		Ctx:        ctx,
+		Plan:       plan,
+		NetworkSvc: networkSvc,
+	}
+	mock.lockApplyRetry.Lock()
+	mock.calls.ApplyRetry = append(mock.calls.ApplyRetry, callInfo)
+	mock.lockApplyRetry.Unlock()
+	return mock.ApplyRetryFunc(ctx, plan, networkSvc)
+}
+
+// ApplyRetryCalls gets all the calls that were made to ApplyRetry.
+// Check the length with:
+//
+//	len(mockedQueueService.ApplyRetryCalls())
+func (mock *QueueServiceMock) ApplyRetryCalls() []struct {
+	Ctx        context.Context
+	Plan       *migration.RetryPlan
+	NetworkSvc migration.NetworkService
+} {
+	var calls []struct {
+		Ctx        context.Context
+		Plan       *migration.RetryPlan
+		NetworkSvc migration.NetworkService
+	}
+	mock.lockApplyRetry.RLock()
+	calls = mock.calls.ApplyRetry
+	mock.lockApplyRetry.RUnlock()
+	return calls
+}
+
+// BeginCancellation calls BeginCancellationFunc.
+func (mock *QueueServiceMock) BeginCancellation(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Cancellation, error) {
+	if mock.BeginCancellationFunc == nil {
+		panic("QueueServiceMock.BeginCancellationFunc: method is nil but QueueService.BeginCancellation was just called")
+	}
+	callInfo := struct {
+		Ctx  context.Context
+		ID   uuid.UUID
+		Kind migration.OwnerKind
+	}{
+		Ctx:  ctx,
+		ID:   id,
+		Kind: kind,
+	}
+	mock.lockBeginCancellation.Lock()
+	mock.calls.BeginCancellation = append(mock.calls.BeginCancellation, callInfo)
+	mock.lockBeginCancellation.Unlock()
+	return mock.BeginCancellationFunc(ctx, id, kind)
+}
+
+// BeginCancellationCalls gets all the calls that were made to BeginCancellation.
+// Check the length with:
+//
+//	len(mockedQueueService.BeginCancellationCalls())
+func (mock *QueueServiceMock) BeginCancellationCalls() []struct {
+	Ctx  context.Context
+	ID   uuid.UUID
+	Kind migration.OwnerKind
+} {
+	var calls []struct {
+		Ctx  context.Context
+		ID   uuid.UUID
+		Kind migration.OwnerKind
+	}
+	mock.lockBeginCancellation.RLock()
+	calls = mock.calls.BeginCancellation
+	mock.lockBeginCancellation.RUnlock()
+	return calls
+}
+
+// BeginWorkerPoll calls BeginWorkerPollFunc.
+func (mock *QueueServiceMock) BeginWorkerPoll(ctx context.Context, id uuid.UUID) (migration.WorkerPoll, error) {
+	if mock.BeginWorkerPollFunc == nil {
+		panic("QueueServiceMock.BeginWorkerPollFunc: method is nil but QueueService.BeginWorkerPoll was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+		ID  uuid.UUID
+	}{
+		Ctx: ctx,
+		ID:  id,
+	}
+	mock.lockBeginWorkerPoll.Lock()
+	mock.calls.BeginWorkerPoll = append(mock.calls.BeginWorkerPoll, callInfo)
+	mock.lockBeginWorkerPoll.Unlock()
+	return mock.BeginWorkerPollFunc(ctx, id)
+}
+
+// BeginWorkerPollCalls gets all the calls that were made to BeginWorkerPoll.
+// Check the length with:
+//
+//	len(mockedQueueService.BeginWorkerPollCalls())
+func (mock *QueueServiceMock) BeginWorkerPollCalls() []struct {
+	Ctx context.Context
+	ID  uuid.UUID
+} {
+	var calls []struct {
+		Ctx context.Context
+		ID  uuid.UUID
+	}
+	mock.lockBeginWorkerPoll.RLock()
+	calls = mock.calls.BeginWorkerPoll
+	mock.lockBeginWorkerPoll.RUnlock()
+	return calls
 }
 
 // CancelByUUID calls CancelByUUIDFunc.
@@ -324,6 +775,90 @@ func (mock *QueueServiceMock) CancelByUUIDCalls() []struct {
 	return calls
 }
 
+// CheckWorkerLogin calls CheckWorkerLoginFunc.
+func (mock *QueueServiceMock) CheckWorkerLogin(ctx context.Context, id uuid.UUID, req api.WorkerLoginRequest, decide func(migration.WorkerLoginState) error) error {
+	if mock.CheckWorkerLoginFunc == nil {
+		panic("QueueServiceMock.CheckWorkerLoginFunc: method is nil but QueueService.CheckWorkerLogin was just called")
+	}
+	callInfo := struct {
+		Ctx    context.Context
+		ID     uuid.UUID
+		Req    api.WorkerLoginRequest
+		Decide func(migration.WorkerLoginState) error
+	}{
+		Ctx:    ctx,
+		ID:     id,
+		Req:    req,
+		Decide: decide,
+	}
+	mock.lockCheckWorkerLogin.Lock()
+	mock.calls.CheckWorkerLogin = append(mock.calls.CheckWorkerLogin, callInfo)
+	mock.lockCheckWorkerLogin.Unlock()
+	return mock.CheckWorkerLoginFunc(ctx, id, req, decide)
+}
+
+// CheckWorkerLoginCalls gets all the calls that were made to CheckWorkerLogin.
+// Check the length with:
+//
+//	len(mockedQueueService.CheckWorkerLoginCalls())
+func (mock *QueueServiceMock) CheckWorkerLoginCalls() []struct {
+	Ctx    context.Context
+	ID     uuid.UUID
+	Req    api.WorkerLoginRequest
+	Decide func(migration.WorkerLoginState) error
+} {
+	var calls []struct {
+		Ctx    context.Context
+		ID     uuid.UUID
+		Req    api.WorkerLoginRequest
+		Decide func(migration.WorkerLoginState) error
+	}
+	mock.lockCheckWorkerLogin.RLock()
+	calls = mock.calls.CheckWorkerLogin
+	mock.lockCheckWorkerLogin.RUnlock()
+	return calls
+}
+
+// CompleteErrorRestore calls CompleteErrorRestoreFunc.
+func (mock *QueueServiceMock) CompleteErrorRestore(ctx context.Context, owner *migration.Owner, observed migration.QueueEntry) error {
+	if mock.CompleteErrorRestoreFunc == nil {
+		panic("QueueServiceMock.CompleteErrorRestoreFunc: method is nil but QueueService.CompleteErrorRestore was just called")
+	}
+	callInfo := struct {
+		Ctx      context.Context
+		Owner    *migration.Owner
+		Observed migration.QueueEntry
+	}{
+		Ctx:      ctx,
+		Owner:    owner,
+		Observed: observed,
+	}
+	mock.lockCompleteErrorRestore.Lock()
+	mock.calls.CompleteErrorRestore = append(mock.calls.CompleteErrorRestore, callInfo)
+	mock.lockCompleteErrorRestore.Unlock()
+	return mock.CompleteErrorRestoreFunc(ctx, owner, observed)
+}
+
+// CompleteErrorRestoreCalls gets all the calls that were made to CompleteErrorRestore.
+// Check the length with:
+//
+//	len(mockedQueueService.CompleteErrorRestoreCalls())
+func (mock *QueueServiceMock) CompleteErrorRestoreCalls() []struct {
+	Ctx      context.Context
+	Owner    *migration.Owner
+	Observed migration.QueueEntry
+} {
+	var calls []struct {
+		Ctx      context.Context
+		Owner    *migration.Owner
+		Observed migration.QueueEntry
+	}
+	mock.lockCompleteErrorRestore.RLock()
+	calls = mock.calls.CompleteErrorRestore
+	mock.lockCompleteErrorRestore.RUnlock()
+	return calls
+}
+
 // CreateEntry calls CreateEntryFunc.
 func (mock *QueueServiceMock) CreateEntry(ctx context.Context, queue migration.QueueEntry) (migration.QueueEntry, error) {
 	if mock.CreateEntryFunc == nil {
@@ -357,6 +892,33 @@ func (mock *QueueServiceMock) CreateEntryCalls() []struct {
 	mock.lockCreateEntry.RLock()
 	calls = mock.calls.CreateEntry
 	mock.lockCreateEntry.RUnlock()
+	return calls
+}
+
+// CreationHoldSnapshot calls CreationHoldSnapshotFunc.
+func (mock *QueueServiceMock) CreationHoldSnapshot() migration.CreationHoldSnapshot {
+	if mock.CreationHoldSnapshotFunc == nil {
+		panic("QueueServiceMock.CreationHoldSnapshotFunc: method is nil but QueueService.CreationHoldSnapshot was just called")
+	}
+	callInfo := struct {
+	}{}
+	mock.lockCreationHoldSnapshot.Lock()
+	mock.calls.CreationHoldSnapshot = append(mock.calls.CreationHoldSnapshot, callInfo)
+	mock.lockCreationHoldSnapshot.Unlock()
+	return mock.CreationHoldSnapshotFunc()
+}
+
+// CreationHoldSnapshotCalls gets all the calls that were made to CreationHoldSnapshot.
+// Check the length with:
+//
+//	len(mockedQueueService.CreationHoldSnapshotCalls())
+func (mock *QueueServiceMock) CreationHoldSnapshotCalls() []struct {
+} {
+	var calls []struct {
+	}
+	mock.lockCreationHoldSnapshot.RLock()
+	calls = mock.calls.CreationHoldSnapshot
+	mock.lockCreationHoldSnapshot.RUnlock()
 	return calls
 }
 
@@ -429,6 +991,74 @@ func (mock *QueueServiceMock) DeleteByUUIDCalls() []struct {
 	mock.lockDeleteByUUID.RLock()
 	calls = mock.calls.DeleteByUUID
 	mock.lockDeleteByUUID.RUnlock()
+	return calls
+}
+
+// EntryBusy calls EntryBusyFunc.
+func (mock *QueueServiceMock) EntryBusy(id uuid.UUID) error {
+	if mock.EntryBusyFunc == nil {
+		panic("QueueServiceMock.EntryBusyFunc: method is nil but QueueService.EntryBusy was just called")
+	}
+	callInfo := struct {
+		ID uuid.UUID
+	}{
+		ID: id,
+	}
+	mock.lockEntryBusy.Lock()
+	mock.calls.EntryBusy = append(mock.calls.EntryBusy, callInfo)
+	mock.lockEntryBusy.Unlock()
+	return mock.EntryBusyFunc(id)
+}
+
+// EntryBusyCalls gets all the calls that were made to EntryBusy.
+// Check the length with:
+//
+//	len(mockedQueueService.EntryBusyCalls())
+func (mock *QueueServiceMock) EntryBusyCalls() []struct {
+	ID uuid.UUID
+} {
+	var calls []struct {
+		ID uuid.UUID
+	}
+	mock.lockEntryBusy.RLock()
+	calls = mock.calls.EntryBusy
+	mock.lockEntryBusy.RUnlock()
+	return calls
+}
+
+// FinishCreationPass calls FinishCreationPassFunc.
+func (mock *QueueServiceMock) FinishCreationPass(generation int64, holds []migration.Waiter) {
+	if mock.FinishCreationPassFunc == nil {
+		panic("QueueServiceMock.FinishCreationPassFunc: method is nil but QueueService.FinishCreationPass was just called")
+	}
+	callInfo := struct {
+		Generation int64
+		Holds      []migration.Waiter
+	}{
+		Generation: generation,
+		Holds:      holds,
+	}
+	mock.lockFinishCreationPass.Lock()
+	mock.calls.FinishCreationPass = append(mock.calls.FinishCreationPass, callInfo)
+	mock.lockFinishCreationPass.Unlock()
+	mock.FinishCreationPassFunc(generation, holds)
+}
+
+// FinishCreationPassCalls gets all the calls that were made to FinishCreationPass.
+// Check the length with:
+//
+//	len(mockedQueueService.FinishCreationPassCalls())
+func (mock *QueueServiceMock) FinishCreationPassCalls() []struct {
+	Generation int64
+	Holds      []migration.Waiter
+} {
+	var calls []struct {
+		Generation int64
+		Holds      []migration.Waiter
+	}
+	mock.lockFinishCreationPass.RLock()
+	calls = mock.calls.FinishCreationPass
+	mock.lockFinishCreationPass.RUnlock()
 	return calls
 }
 
@@ -688,10 +1318,189 @@ func (mock *QueueServiceMock) GetNextWindowCalls() []struct {
 	return calls
 }
 
-// NewWorkerCommandByInstanceUUID calls NewWorkerCommandByInstanceUUIDFunc.
-func (mock *QueueServiceMock) NewWorkerCommandByInstanceUUID(ctx context.Context, id uuid.UUID) (migration.WorkerCommand, error) {
-	if mock.NewWorkerCommandByInstanceUUIDFunc == nil {
-		panic("QueueServiceMock.NewWorkerCommandByInstanceUUIDFunc: method is nil but QueueService.NewWorkerCommandByInstanceUUID was just called")
+// GetNextWindowConfigured calls GetNextWindowConfiguredFunc.
+func (mock *QueueServiceMock) GetNextWindowConfigured(ctx context.Context, q migration.QueueEntry) (*migration.Window, bool, error) {
+	if mock.GetNextWindowConfiguredFunc == nil {
+		panic("QueueServiceMock.GetNextWindowConfiguredFunc: method is nil but QueueService.GetNextWindowConfigured was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+		Q   migration.QueueEntry
+	}{
+		Ctx: ctx,
+		Q:   q,
+	}
+	mock.lockGetNextWindowConfigured.Lock()
+	mock.calls.GetNextWindowConfigured = append(mock.calls.GetNextWindowConfigured, callInfo)
+	mock.lockGetNextWindowConfigured.Unlock()
+	return mock.GetNextWindowConfiguredFunc(ctx, q)
+}
+
+// GetNextWindowConfiguredCalls gets all the calls that were made to GetNextWindowConfigured.
+// Check the length with:
+//
+//	len(mockedQueueService.GetNextWindowConfiguredCalls())
+func (mock *QueueServiceMock) GetNextWindowConfiguredCalls() []struct {
+	Ctx context.Context
+	Q   migration.QueueEntry
+} {
+	var calls []struct {
+		Ctx context.Context
+		Q   migration.QueueEntry
+	}
+	mock.lockGetNextWindowConfigured.RLock()
+	calls = mock.calls.GetNextWindowConfigured
+	mock.lockGetNextWindowConfigured.RUnlock()
+	return calls
+}
+
+// KeepWaiter calls KeepWaiterFunc.
+func (mock *QueueServiceMock) KeepWaiter(ctx context.Context, id uuid.UUID, visit migration.WorkerVisit, seq int64) (migration.HostDecision, error) {
+	if mock.KeepWaiterFunc == nil {
+		panic("QueueServiceMock.KeepWaiterFunc: method is nil but QueueService.KeepWaiter was just called")
+	}
+	callInfo := struct {
+		Ctx   context.Context
+		ID    uuid.UUID
+		Visit migration.WorkerVisit
+		Seq   int64
+	}{
+		Ctx:   ctx,
+		ID:    id,
+		Visit: visit,
+		Seq:   seq,
+	}
+	mock.lockKeepWaiter.Lock()
+	mock.calls.KeepWaiter = append(mock.calls.KeepWaiter, callInfo)
+	mock.lockKeepWaiter.Unlock()
+	return mock.KeepWaiterFunc(ctx, id, visit, seq)
+}
+
+// KeepWaiterCalls gets all the calls that were made to KeepWaiter.
+// Check the length with:
+//
+//	len(mockedQueueService.KeepWaiterCalls())
+func (mock *QueueServiceMock) KeepWaiterCalls() []struct {
+	Ctx   context.Context
+	ID    uuid.UUID
+	Visit migration.WorkerVisit
+	Seq   int64
+} {
+	var calls []struct {
+		Ctx   context.Context
+		ID    uuid.UUID
+		Visit migration.WorkerVisit
+		Seq   int64
+	}
+	mock.lockKeepWaiter.RLock()
+	calls = mock.calls.KeepWaiter
+	mock.lockKeepWaiter.RUnlock()
+	return calls
+}
+
+// NewCreationForecast calls NewCreationForecastFunc.
+func (mock *QueueServiceMock) NewCreationForecast(ctx context.Context) (*migration.CreationForecast, error) {
+	if mock.NewCreationForecastFunc == nil {
+		panic("QueueServiceMock.NewCreationForecastFunc: method is nil but QueueService.NewCreationForecast was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+	}{
+		Ctx: ctx,
+	}
+	mock.lockNewCreationForecast.Lock()
+	mock.calls.NewCreationForecast = append(mock.calls.NewCreationForecast, callInfo)
+	mock.lockNewCreationForecast.Unlock()
+	return mock.NewCreationForecastFunc(ctx)
+}
+
+// NewCreationForecastCalls gets all the calls that were made to NewCreationForecast.
+// Check the length with:
+//
+//	len(mockedQueueService.NewCreationForecastCalls())
+func (mock *QueueServiceMock) NewCreationForecastCalls() []struct {
+	Ctx context.Context
+} {
+	var calls []struct {
+		Ctx context.Context
+	}
+	mock.lockNewCreationForecast.RLock()
+	calls = mock.calls.NewCreationForecast
+	mock.lockNewCreationForecast.RUnlock()
+	return calls
+}
+
+// Parking calls ParkingFunc.
+func (mock *QueueServiceMock) Parking() *migration.WorkerParking {
+	if mock.ParkingFunc == nil {
+		panic("QueueServiceMock.ParkingFunc: method is nil but QueueService.Parking was just called")
+	}
+	callInfo := struct {
+	}{}
+	mock.lockParking.Lock()
+	mock.calls.Parking = append(mock.calls.Parking, callInfo)
+	mock.lockParking.Unlock()
+	return mock.ParkingFunc()
+}
+
+// ParkingCalls gets all the calls that were made to Parking.
+// Check the length with:
+//
+//	len(mockedQueueService.ParkingCalls())
+func (mock *QueueServiceMock) ParkingCalls() []struct {
+} {
+	var calls []struct {
+	}
+	mock.lockParking.RLock()
+	calls = mock.calls.Parking
+	mock.lockParking.RUnlock()
+	return calls
+}
+
+// PrepareRetry calls PrepareRetryFunc.
+func (mock *QueueServiceMock) PrepareRetry(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.RetryPlan, error) {
+	if mock.PrepareRetryFunc == nil {
+		panic("QueueServiceMock.PrepareRetryFunc: method is nil but QueueService.PrepareRetry was just called")
+	}
+	callInfo := struct {
+		Ctx        context.Context
+		ID         uuid.UUID
+		NetworkSvc migration.NetworkService
+	}{
+		Ctx:        ctx,
+		ID:         id,
+		NetworkSvc: networkSvc,
+	}
+	mock.lockPrepareRetry.Lock()
+	mock.calls.PrepareRetry = append(mock.calls.PrepareRetry, callInfo)
+	mock.lockPrepareRetry.Unlock()
+	return mock.PrepareRetryFunc(ctx, id, networkSvc)
+}
+
+// PrepareRetryCalls gets all the calls that were made to PrepareRetry.
+// Check the length with:
+//
+//	len(mockedQueueService.PrepareRetryCalls())
+func (mock *QueueServiceMock) PrepareRetryCalls() []struct {
+	Ctx        context.Context
+	ID         uuid.UUID
+	NetworkSvc migration.NetworkService
+} {
+	var calls []struct {
+		Ctx        context.Context
+		ID         uuid.UUID
+		NetworkSvc migration.NetworkService
+	}
+	mock.lockPrepareRetry.RLock()
+	calls = mock.calls.PrepareRetry
+	mock.lockPrepareRetry.RUnlock()
+	return calls
+}
+
+// PreviewHostAdmission calls PreviewHostAdmissionFunc.
+func (mock *QueueServiceMock) PreviewHostAdmission(ctx context.Context, id uuid.UUID) (migration.HostDecision, error) {
+	if mock.PreviewHostAdmissionFunc == nil {
+		panic("QueueServiceMock.PreviewHostAdmissionFunc: method is nil but QueueService.PreviewHostAdmission was just called")
 	}
 	callInfo := struct {
 		Ctx context.Context
@@ -700,17 +1509,17 @@ func (mock *QueueServiceMock) NewWorkerCommandByInstanceUUID(ctx context.Context
 		Ctx: ctx,
 		ID:  id,
 	}
-	mock.lockNewWorkerCommandByInstanceUUID.Lock()
-	mock.calls.NewWorkerCommandByInstanceUUID = append(mock.calls.NewWorkerCommandByInstanceUUID, callInfo)
-	mock.lockNewWorkerCommandByInstanceUUID.Unlock()
-	return mock.NewWorkerCommandByInstanceUUIDFunc(ctx, id)
+	mock.lockPreviewHostAdmission.Lock()
+	mock.calls.PreviewHostAdmission = append(mock.calls.PreviewHostAdmission, callInfo)
+	mock.lockPreviewHostAdmission.Unlock()
+	return mock.PreviewHostAdmissionFunc(ctx, id)
 }
 
-// NewWorkerCommandByInstanceUUIDCalls gets all the calls that were made to NewWorkerCommandByInstanceUUID.
+// PreviewHostAdmissionCalls gets all the calls that were made to PreviewHostAdmission.
 // Check the length with:
 //
-//	len(mockedQueueService.NewWorkerCommandByInstanceUUIDCalls())
-func (mock *QueueServiceMock) NewWorkerCommandByInstanceUUIDCalls() []struct {
+//	len(mockedQueueService.PreviewHostAdmissionCalls())
+func (mock *QueueServiceMock) PreviewHostAdmissionCalls() []struct {
 	Ctx context.Context
 	ID  uuid.UUID
 } {
@@ -718,9 +1527,9 @@ func (mock *QueueServiceMock) NewWorkerCommandByInstanceUUIDCalls() []struct {
 		Ctx context.Context
 		ID  uuid.UUID
 	}
-	mock.lockNewWorkerCommandByInstanceUUID.RLock()
-	calls = mock.calls.NewWorkerCommandByInstanceUUID
-	mock.lockNewWorkerCommandByInstanceUUID.RUnlock()
+	mock.lockPreviewHostAdmission.RLock()
+	calls = mock.calls.PreviewHostAdmission
+	mock.lockPreviewHostAdmission.RUnlock()
 	return calls
 }
 
@@ -764,6 +1573,110 @@ func (mock *QueueServiceMock) ProcessWorkerUpdateCalls() []struct {
 	return calls
 }
 
+// ReleaseEntries calls ReleaseEntriesFunc.
+func (mock *QueueServiceMock) ReleaseEntries(owners []*migration.Owner) {
+	if mock.ReleaseEntriesFunc == nil {
+		panic("QueueServiceMock.ReleaseEntriesFunc: method is nil but QueueService.ReleaseEntries was just called")
+	}
+	callInfo := struct {
+		Owners []*migration.Owner
+	}{
+		Owners: owners,
+	}
+	mock.lockReleaseEntries.Lock()
+	mock.calls.ReleaseEntries = append(mock.calls.ReleaseEntries, callInfo)
+	mock.lockReleaseEntries.Unlock()
+	mock.ReleaseEntriesFunc(owners)
+}
+
+// ReleaseEntriesCalls gets all the calls that were made to ReleaseEntries.
+// Check the length with:
+//
+//	len(mockedQueueService.ReleaseEntriesCalls())
+func (mock *QueueServiceMock) ReleaseEntriesCalls() []struct {
+	Owners []*migration.Owner
+} {
+	var calls []struct {
+		Owners []*migration.Owner
+	}
+	mock.lockReleaseEntries.RLock()
+	calls = mock.calls.ReleaseEntries
+	mock.lockReleaseEntries.RUnlock()
+	return calls
+}
+
+// ReleaseInstance calls ReleaseInstanceFunc.
+func (mock *QueueServiceMock) ReleaseInstance(owner *migration.Owner) {
+	if mock.ReleaseInstanceFunc == nil {
+		panic("QueueServiceMock.ReleaseInstanceFunc: method is nil but QueueService.ReleaseInstance was just called")
+	}
+	callInfo := struct {
+		Owner *migration.Owner
+	}{
+		Owner: owner,
+	}
+	mock.lockReleaseInstance.Lock()
+	mock.calls.ReleaseInstance = append(mock.calls.ReleaseInstance, callInfo)
+	mock.lockReleaseInstance.Unlock()
+	mock.ReleaseInstanceFunc(owner)
+}
+
+// ReleaseInstanceCalls gets all the calls that were made to ReleaseInstance.
+// Check the length with:
+//
+//	len(mockedQueueService.ReleaseInstanceCalls())
+func (mock *QueueServiceMock) ReleaseInstanceCalls() []struct {
+	Owner *migration.Owner
+} {
+	var calls []struct {
+		Owner *migration.Owner
+	}
+	mock.lockReleaseInstance.RLock()
+	calls = mock.calls.ReleaseInstance
+	mock.lockReleaseInstance.RUnlock()
+	return calls
+}
+
+// ReserveInstance calls ReserveInstanceFunc.
+func (mock *QueueServiceMock) ReserveInstance(ctx context.Context, id uuid.UUID, kind migration.OwnerKind) (*migration.Owner, error) {
+	if mock.ReserveInstanceFunc == nil {
+		panic("QueueServiceMock.ReserveInstanceFunc: method is nil but QueueService.ReserveInstance was just called")
+	}
+	callInfo := struct {
+		Ctx  context.Context
+		ID   uuid.UUID
+		Kind migration.OwnerKind
+	}{
+		Ctx:  ctx,
+		ID:   id,
+		Kind: kind,
+	}
+	mock.lockReserveInstance.Lock()
+	mock.calls.ReserveInstance = append(mock.calls.ReserveInstance, callInfo)
+	mock.lockReserveInstance.Unlock()
+	return mock.ReserveInstanceFunc(ctx, id, kind)
+}
+
+// ReserveInstanceCalls gets all the calls that were made to ReserveInstance.
+// Check the length with:
+//
+//	len(mockedQueueService.ReserveInstanceCalls())
+func (mock *QueueServiceMock) ReserveInstanceCalls() []struct {
+	Ctx  context.Context
+	ID   uuid.UUID
+	Kind migration.OwnerKind
+} {
+	var calls []struct {
+		Ctx  context.Context
+		ID   uuid.UUID
+		Kind migration.OwnerKind
+	}
+	mock.lockReserveInstance.RLock()
+	calls = mock.calls.ReserveInstance
+	mock.lockReserveInstance.RUnlock()
+	return calls
+}
+
 // RetryByUUID calls RetryByUUIDFunc.
 func (mock *QueueServiceMock) RetryByUUID(ctx context.Context, id uuid.UUID, networkSvc migration.NetworkService) (*migration.QueueEntry, error) {
 	if mock.RetryByUUIDFunc == nil {
@@ -801,6 +1714,70 @@ func (mock *QueueServiceMock) RetryByUUIDCalls() []struct {
 	mock.lockRetryByUUID.RLock()
 	calls = mock.calls.RetryByUUID
 	mock.lockRetryByUUID.RUnlock()
+	return calls
+}
+
+// RevokeWorkerExecution calls RevokeWorkerExecutionFunc.
+func (mock *QueueServiceMock) RevokeWorkerExecution(id uuid.UUID) {
+	if mock.RevokeWorkerExecutionFunc == nil {
+		panic("QueueServiceMock.RevokeWorkerExecutionFunc: method is nil but QueueService.RevokeWorkerExecution was just called")
+	}
+	callInfo := struct {
+		ID uuid.UUID
+	}{
+		ID: id,
+	}
+	mock.lockRevokeWorkerExecution.Lock()
+	mock.calls.RevokeWorkerExecution = append(mock.calls.RevokeWorkerExecution, callInfo)
+	mock.lockRevokeWorkerExecution.Unlock()
+	mock.RevokeWorkerExecutionFunc(id)
+}
+
+// RevokeWorkerExecutionCalls gets all the calls that were made to RevokeWorkerExecution.
+// Check the length with:
+//
+//	len(mockedQueueService.RevokeWorkerExecutionCalls())
+func (mock *QueueServiceMock) RevokeWorkerExecutionCalls() []struct {
+	ID uuid.UUID
+} {
+	var calls []struct {
+		ID uuid.UUID
+	}
+	mock.lockRevokeWorkerExecution.RLock()
+	calls = mock.calls.RevokeWorkerExecution
+	mock.lockRevokeWorkerExecution.RUnlock()
+	return calls
+}
+
+// SetRankedDispatch calls SetRankedDispatchFunc.
+func (mock *QueueServiceMock) SetRankedDispatch(enabled bool) {
+	if mock.SetRankedDispatchFunc == nil {
+		panic("QueueServiceMock.SetRankedDispatchFunc: method is nil but QueueService.SetRankedDispatch was just called")
+	}
+	callInfo := struct {
+		Enabled bool
+	}{
+		Enabled: enabled,
+	}
+	mock.lockSetRankedDispatch.Lock()
+	mock.calls.SetRankedDispatch = append(mock.calls.SetRankedDispatch, callInfo)
+	mock.lockSetRankedDispatch.Unlock()
+	mock.SetRankedDispatchFunc(enabled)
+}
+
+// SetRankedDispatchCalls gets all the calls that were made to SetRankedDispatch.
+// Check the length with:
+//
+//	len(mockedQueueService.SetRankedDispatchCalls())
+func (mock *QueueServiceMock) SetRankedDispatchCalls() []struct {
+	Enabled bool
+} {
+	var calls []struct {
+		Enabled bool
+	}
+	mock.lockSetRankedDispatch.RLock()
+	calls = mock.calls.SetRankedDispatch
+	mock.lockSetRankedDispatch.RUnlock()
 	return calls
 }
 
@@ -880,6 +1857,46 @@ func (mock *QueueServiceMock) UpdatePlacementByUUIDCalls() []struct {
 	return calls
 }
 
+// UpdateSourceHosts calls UpdateSourceHostsFunc.
+func (mock *QueueServiceMock) UpdateSourceHosts(ctx context.Context, hosts map[uuid.UUID]string, readAt time.Time) error {
+	if mock.UpdateSourceHostsFunc == nil {
+		panic("QueueServiceMock.UpdateSourceHostsFunc: method is nil but QueueService.UpdateSourceHosts was just called")
+	}
+	callInfo := struct {
+		Ctx    context.Context
+		Hosts  map[uuid.UUID]string
+		ReadAt time.Time
+	}{
+		Ctx:    ctx,
+		Hosts:  hosts,
+		ReadAt: readAt,
+	}
+	mock.lockUpdateSourceHosts.Lock()
+	mock.calls.UpdateSourceHosts = append(mock.calls.UpdateSourceHosts, callInfo)
+	mock.lockUpdateSourceHosts.Unlock()
+	return mock.UpdateSourceHostsFunc(ctx, hosts, readAt)
+}
+
+// UpdateSourceHostsCalls gets all the calls that were made to UpdateSourceHosts.
+// Check the length with:
+//
+//	len(mockedQueueService.UpdateSourceHostsCalls())
+func (mock *QueueServiceMock) UpdateSourceHostsCalls() []struct {
+	Ctx    context.Context
+	Hosts  map[uuid.UUID]string
+	ReadAt time.Time
+} {
+	var calls []struct {
+		Ctx    context.Context
+		Hosts  map[uuid.UUID]string
+		ReadAt time.Time
+	}
+	mock.lockUpdateSourceHosts.RLock()
+	calls = mock.calls.UpdateSourceHosts
+	mock.lockUpdateSourceHosts.RUnlock()
+	return calls
+}
+
 // UpdateStatusByUUID calls UpdateStatusByUUIDFunc.
 func (mock *QueueServiceMock) UpdateStatusByUUID(ctx context.Context, id uuid.UUID, status api.MigrationStatusType, statusMessage string, importStage migration.ImportStage, windowID *string) (*migration.QueueEntry, error) {
 	if mock.UpdateStatusByUUIDFunc == nil {
@@ -929,5 +1946,37 @@ func (mock *QueueServiceMock) UpdateStatusByUUIDCalls() []struct {
 	mock.lockUpdateStatusByUUID.RLock()
 	calls = mock.calls.UpdateStatusByUUID
 	mock.lockUpdateStatusByUUID.RUnlock()
+	return calls
+}
+
+// Watchdog calls WatchdogFunc.
+func (mock *QueueServiceMock) Watchdog(observed migration.QueueEntry) *migration.Watchdog {
+	if mock.WatchdogFunc == nil {
+		panic("QueueServiceMock.WatchdogFunc: method is nil but QueueService.Watchdog was just called")
+	}
+	callInfo := struct {
+		Observed migration.QueueEntry
+	}{
+		Observed: observed,
+	}
+	mock.lockWatchdog.Lock()
+	mock.calls.Watchdog = append(mock.calls.Watchdog, callInfo)
+	mock.lockWatchdog.Unlock()
+	return mock.WatchdogFunc(observed)
+}
+
+// WatchdogCalls gets all the calls that were made to Watchdog.
+// Check the length with:
+//
+//	len(mockedQueueService.WatchdogCalls())
+func (mock *QueueServiceMock) WatchdogCalls() []struct {
+	Observed migration.QueueEntry
+} {
+	var calls []struct {
+		Observed migration.QueueEntry
+	}
+	mock.lockWatchdog.RLock()
+	calls = mock.calls.Watchdog
+	mock.lockWatchdog.RUnlock()
 	return calls
 }

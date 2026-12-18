@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,13 +14,17 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/govmomi/simulator"
 
 	"github.com/FuturFusion/migration-manager/cmd/migration-manager/internal/config"
+	internalapi "github.com/FuturFusion/migration-manager/internal/api"
 	"github.com/FuturFusion/migration-manager/internal/testcert"
 	"github.com/FuturFusion/migration-manager/internal/testing/queue"
 	"github.com/FuturFusion/migration-manager/shared/api"
@@ -59,7 +65,7 @@ func setupVCSimulator() (*simulator.Model, error) {
 
 	model.Service.RegisterEndpoints = true
 	model.Service.Listen = &url.URL{
-		Host: "127.0.0.1:8989",
+		Host: "127.0.0.1:0",
 		User: url.UserPassword(vcUser, vcPassword),
 	}
 
@@ -207,6 +213,278 @@ func TestSourceAdd(t *testing.T) {
 			tc.assertErr(t, err)
 		})
 	}
+}
+
+type sourceRequest struct {
+	method  string
+	path    string
+	body    []byte
+	readErr error
+}
+
+func runSourceCommand(t *testing.T, args []string, asker Asker, existingSource string) (*cobra.Command, []sourceRequest, error) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var requests []sourceRequest
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, sourceRequest{method: r.Method, path: r.URL.Path, body: body, readErr: err})
+		mu.Unlock()
+
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(existingSource))
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"Metadata": {"ConnectivityStatus": "OK"}}`))
+	}))
+	defer server.Close()
+
+	serverCert, err := x509.ParseCertificate(server.TLS.Certificates[0].Certificate[0])
+	require.NoError(t, err)
+
+	global := &CmdGlobal{
+		Asker: asker,
+		config: &config.Config{
+			DefaultRemote: "default",
+			Remotes: map[string]config.Remote{
+				"default": {
+					Addr:       server.URL,
+					AuthType:   config.AuthTypeTLS,
+					ServerCert: api.Certificate{Certificate: serverCert},
+				},
+			},
+		},
+	}
+
+	cmd := (&CmdSource{Global: global}).Command()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(args)
+	err = cmd.Execute()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	for _, req := range requests {
+		require.NoError(t, req.readErr)
+	}
+
+	return cmd, requests, err
+}
+
+type hostSessionLimitCase struct {
+	name     string
+	kind     api.SourceType
+	stored   int
+	flag     string
+	want     int // Zero means the key must be absent.
+	wantErr  string
+	parseErr bool
+}
+
+func TestSourceHostSessionLimit(t *testing.T) {
+	const vmwareOnly = "--host-session-limit is only valid for VMware sources"
+	belowMinimum := fmt.Sprintf("--host-session-limit must be -1 (no limit), 0 (default of %d) or a positive integer", api.DefaultHostSessionLimit)
+
+	refusals := []hostSessionLimitCase{
+		{name: "below_minimum", kind: api.SOURCETYPE_VMWARE, flag: "-2", wantErr: belowMinimum},
+		{name: "fractional", kind: api.SOURCETYPE_VMWARE, flag: "1.5", parseErr: true},
+		{name: "nsxt_zero", kind: api.SOURCETYPE_NSX_T, flag: "0", wantErr: vmwareOnly},
+		{name: "nsxt_unlimited", kind: api.SOURCETYPE_NSX_T, flag: "-1", wantErr: vmwareOnly},
+		{name: "nsxt_positive", kind: api.SOURCETYPE_NSX_T, flag: "7", wantErr: vmwareOnly},
+		{name: "vrops_zero", kind: api.SOURCETYPE_VROPS, flag: "0", wantErr: vmwareOnly},
+		{name: "vrops_unlimited", kind: api.SOURCETYPE_VROPS, flag: "-1", wantErr: vmwareOnly},
+		{name: "vrops_positive", kind: api.SOURCETYPE_VROPS, flag: "7", wantErr: vmwareOnly},
+	}
+
+	t.Run("add", func(t *testing.T) {
+		cases := []hostSessionLimitCase{
+			{name: "omitted", kind: api.SOURCETYPE_VMWARE},
+			{name: "zero", kind: api.SOURCETYPE_VMWARE, flag: "0"},
+			{name: "unlimited", kind: api.SOURCETYPE_VMWARE, flag: "-1", want: -1},
+			{name: "positive", kind: api.SOURCETYPE_VMWARE, flag: "7", want: 7},
+		}
+
+		for _, tc := range append(cases, refusals...) {
+			t.Run(tc.name, func(t *testing.T) {
+				runHostSessionLimitCase(t, "add", tc, "host-session-limit", "host_session_limit")
+			})
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		cases := []hostSessionLimitCase{
+			{name: "keep_unlimited", kind: api.SOURCETYPE_VMWARE, stored: -1, want: -1},
+			{name: "keep_positive", kind: api.SOURCETYPE_VMWARE, stored: 7, want: 7},
+			{name: "reset_unlimited", kind: api.SOURCETYPE_VMWARE, stored: -1, flag: "0"},
+			{name: "reset_positive", kind: api.SOURCETYPE_VMWARE, stored: 7, flag: "0"},
+			{name: "set_unlimited", kind: api.SOURCETYPE_VMWARE, stored: 7, flag: "-1", want: -1},
+			{name: "set_positive", kind: api.SOURCETYPE_VMWARE, stored: -1, flag: "7", want: 7},
+		}
+
+		for _, tc := range append(cases, refusals...) {
+			t.Run(tc.name, func(t *testing.T) {
+				runHostSessionLimitCase(t, "update", tc, "host-session-limit", "host_session_limit")
+			})
+		}
+	})
+}
+
+// runHostSessionLimitCase runs one case of an integer host cap flag (flagName) that is stored in the source property
+// key.
+func runHostSessionLimitCase(t *testing.T, command string, tc hostSessionLimitCase, flagName string, key string) {
+	t.Helper()
+
+	endpoint := vCenterSimulator.URL.String()
+	args := []string{command, string(tc.kind), "vc", endpoint}
+	answers := []string{vcUser, "10m", "10s", "dc01"}
+	wantPath := "/sources"
+	wantMethod := http.MethodPost
+	if command == "update" {
+		args = []string{command, "vc"}
+		answers = []string{"vc", endpoint, "10m", "10s", "dc01", testcert.LocalhostCertFingerprint}
+		wantPath += "/vc"
+		wantMethod = http.MethodPut
+	}
+
+	if tc.flag != "" {
+		args = append(args, "--"+flagName+"="+tc.flag)
+	}
+
+	asker := &AskerMock{
+		AskStringFunc: func(string, string, func(string) error) (string, error) {
+			if len(answers) == 0 {
+				return "", fmt.Errorf("unexpected source prompt")
+			}
+
+			answer := answers[0]
+			answers = answers[1:]
+			return answer, nil
+		},
+		AskPasswordOnceFunc: func(string) (string, error) {
+			return vcPassword, nil
+		},
+		AskIntFunc: func(string, int64, int64, string, func(int64) error) (int64, error) {
+			return 10, nil
+		},
+		AskBoolFunc: func(string, string) (bool, error) {
+			return false, nil
+		},
+	}
+
+	existingSource := fmt.Sprintf(`{
+  "status_code": 200,
+  "status": "Success",
+  "metadata": {
+    "name": "vc",
+    "source_type": %q,
+    "properties": {
+      "endpoint": %q,
+      "username": %q,
+      "password": %q,
+      "trusted_server_certificate_fingerprint": %q,
+      %q: %d
+    }
+  }
+}`, tc.kind, endpoint, vcUser, vcPassword, testcert.LocalhostCertFingerprint, key, tc.stored)
+
+	cmd, requests, err := runSourceCommand(t, args, asker, existingSource)
+	for _, req := range requests {
+		require.True(t, strings.HasSuffix(req.path, wantPath), "unexpected path %q", req.path)
+	}
+
+	if tc.parseErr {
+		require.Empty(t, requests)
+		require.ErrorContains(t, err, flagName)
+		require.ErrorContains(t, err, tc.flag)
+
+		sub, _, findErr := cmd.Find([]string{command})
+		require.NoError(t, findErr)
+		flag := sub.Flag(flagName)
+		require.NotNil(t, flag)
+		require.Equal(t, "int", flag.Value.Type())
+		return
+	}
+
+	if command == "update" {
+		require.NotEmpty(t, requests)
+		require.Equal(t, http.MethodGet, requests[0].method)
+		requests = requests[1:]
+	}
+
+	if tc.wantErr != "" {
+		require.Empty(t, requests)
+		require.EqualError(t, err, tc.wantErr)
+		return
+	}
+
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.Equal(t, wantMethod, requests[0].method)
+
+	var payload struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+
+	require.NoError(t, json.Unmarshal(requests[0].body, &payload))
+	require.NotNil(t, payload.Properties)
+	if tc.want == 0 {
+		require.NotContains(t, payload.Properties, key)
+		return
+	}
+
+	require.Contains(t, payload.Properties, key)
+	var got int
+	require.NoError(t, json.Unmarshal(payload.Properties[key], &got))
+	require.Equal(t, tc.want, got)
+}
+
+func TestSourceHostNFCMemoryLimit(t *testing.T) {
+	const vmwareOnly = "--host-nfc-memory-limit-mib is only valid for VMware sources"
+	outOfRange := fmt.Sprintf("--host-nfc-memory-limit-mib must be -1 (no budget), 0 (default of %d) or between 1 and %d", api.DefaultHostNFCMemoryLimitMiB, api.MaxHostNFCMemoryLimitMiB)
+
+	refusals := []hostSessionLimitCase{
+		{name: "below_minimum", kind: api.SOURCETYPE_VMWARE, flag: "-2", wantErr: outOfRange},
+		{name: "above_maximum", kind: api.SOURCETYPE_VMWARE, flag: "4097", wantErr: outOfRange},
+		{name: "fractional", kind: api.SOURCETYPE_VMWARE, flag: "1.5", parseErr: true},
+		{name: "nsxt_positive", kind: api.SOURCETYPE_NSX_T, flag: "96", wantErr: vmwareOnly},
+		{name: "vrops_unlimited", kind: api.SOURCETYPE_VROPS, flag: "-1", wantErr: vmwareOnly},
+	}
+
+	t.Run("add", func(t *testing.T) {
+		cases := []hostSessionLimitCase{
+			{name: "omitted", kind: api.SOURCETYPE_VMWARE},
+			{name: "zero", kind: api.SOURCETYPE_VMWARE, flag: "0"},
+			{name: "no_budget", kind: api.SOURCETYPE_VMWARE, flag: "-1", want: -1},
+			{name: "esxi8", kind: api.SOURCETYPE_VMWARE, flag: "96", want: 96},
+			{name: "maximum", kind: api.SOURCETYPE_VMWARE, flag: "4096", want: 4096},
+		}
+
+		for _, tc := range append(cases, refusals...) {
+			t.Run(tc.name, func(t *testing.T) {
+				runHostSessionLimitCase(t, "add", tc, "host-nfc-memory-limit-mib", "host_nfc_memory_limit_mib")
+			})
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		cases := []hostSessionLimitCase{
+			{name: "keep_no_budget", kind: api.SOURCETYPE_VMWARE, stored: -1, want: -1},
+			{name: "keep_positive", kind: api.SOURCETYPE_VMWARE, stored: 96, want: 96},
+			{name: "reset_positive", kind: api.SOURCETYPE_VMWARE, stored: 96, flag: "0"},
+			{name: "set_no_budget", kind: api.SOURCETYPE_VMWARE, stored: 96, flag: "-1", want: -1},
+			{name: "set_positive", kind: api.SOURCETYPE_VMWARE, stored: -1, flag: "48", want: 48},
+		}
+
+		for _, tc := range append(cases, refusals...) {
+			t.Run(tc.name, func(t *testing.T) {
+				runHostSessionLimitCase(t, "update", tc, "host-nfc-memory-limit-mib", "host_nfc_memory_limit_mib")
+			})
+		}
+	})
 }
 
 func TestSourceList(t *testing.T) {
@@ -636,4 +914,144 @@ func TestSourceUpdate(t *testing.T) {
 			require.Empty(t, tc.migrationManagerdResponses)
 		})
 	}
+}
+
+func TestSourceUpdateTimeoutDefaults(t *testing.T) {
+	const (
+		connectionPrompt = "Connection timeout for the source"
+		importPrompt     = "VM import timeout for the source"
+	)
+
+	shared := api.VMwareProperties{
+		Endpoint:                            "https://vc.example",
+		Username:                            vcUser,
+		Password:                            vcPassword,
+		ConnectivityStatus:                  api.EXTERNALCONNECTIVITYSTATUS_OK,
+		TrustedServerCertificateFingerprint: testcert.LocalhostCertFingerprint,
+		ImportLimit:                         17,
+		SyncLimit:                           3,
+		Datacenters:                         []string{"/DC1/...", "/DC2/..."},
+		ConnectionTimeout:                   api.AsDuration(43 * time.Second),
+		SyncTimeout:                         api.AsDuration(2*time.Minute + 17*time.Second),
+	}
+
+	vmware := shared
+	vmware.DiskLibrary = api.DISKLIBRARY_OPENVDDK
+	vmware.Transports = []string{"nbdssl"}
+	vmware.HostSessionLimit = 7
+
+	lab := vmware
+	lab.ConnectionTimeout = api.AsDuration(10 * time.Minute)
+	lab.SyncTimeout = api.AsDuration(10 * time.Second)
+
+	cert, _ := pem.Decode(testcert.LocalhostCert)
+	require.NotNil(t, cert)
+	withCert := vmware
+	withCert.ServerCertificate = cert.Bytes
+	withCert.TrustedServerCACertificates = []string{string(testcert.LocalhostCert)}
+
+	connectionOnly := vmware
+	connectionOnly.ConnectionTimeout = api.AsDuration(71 * time.Second)
+	importOnly := vmware
+	importOnly.SyncTimeout = api.AsDuration(29 * time.Second)
+
+	tests := []struct {
+		name   string
+		kind   api.SourceType
+		stored api.VMwareProperties
+		prompt string
+		answer string
+		want   api.VMwareProperties
+	}{
+		{name: "vmware_lab_enter", kind: api.SOURCETYPE_VMWARE, stored: lab, want: lab},
+		{name: "vmware_custom_enter", kind: api.SOURCETYPE_VMWARE, stored: withCert, want: withCert},
+		{name: "nsxt_enter", kind: api.SOURCETYPE_NSX_T, stored: shared, want: shared},
+		{name: "connection_only", kind: api.SOURCETYPE_VMWARE, stored: vmware, prompt: connectionPrompt, answer: "71s", want: connectionOnly},
+		{name: "import_only", kind: api.SOURCETYPE_VMWARE, stored: vmware, prompt: importPrompt, answer: "29s", want: importOnly},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var properties any = tc.stored
+			if tc.kind == api.SOURCETYPE_NSX_T {
+				properties = internalapi.NSXSourceProperties{VMwareProperties: tc.stored}
+			}
+
+			raw, err := json.Marshal(properties)
+			require.NoError(t, err)
+			existingSource := fmt.Sprintf(`{
+  "status_code": 200,
+  "status": "Success",
+  "metadata": {"name": "vc", "source_type": %q, "properties": %s}
+}`, tc.kind, raw)
+
+			asker := &AskerMock{
+				AskStringFunc: func(question, defaultAnswer string, _ func(string) error) (string, error) {
+					if tc.prompt != "" && strings.HasPrefix(question, tc.prompt) {
+						return tc.answer, nil
+					}
+
+					return defaultAnswer, nil
+				},
+				AskIntFunc: func(_ string, _, _ int64, defaultAnswer string, _ func(int64) error) (int64, error) {
+					return strconv.ParseInt(defaultAnswer, 10, 64)
+				},
+				AskBoolFunc: func(_, defaultAnswer string) (bool, error) {
+					require.Equal(t, "no", defaultAnswer)
+					return false, nil
+				},
+				AskPasswordOnceFunc: func(string) (string, error) {
+					return "", fmt.Errorf("unexpected password prompt")
+				},
+			}
+
+			_, requests, err := runSourceCommand(t, []string{"update", "vc"}, asker, existingSource)
+			require.NoError(t, err)
+			require.Len(t, requests, 2)
+			require.Equal(t, http.MethodGet, requests[0].method)
+			require.Equal(t, http.MethodPut, requests[1].method)
+			for _, req := range requests {
+				require.Equal(t, "/1.0/sources/vc", req.path)
+			}
+
+			require.Len(t, asker.AskBoolCalls(), 1)
+			require.Empty(t, asker.AskPasswordOnceCalls())
+			requireTimeoutPrompt(t, asker, connectionPrompt, tc.stored.ConnectionTimeout.String())
+			requireTimeoutPrompt(t, asker, importPrompt, tc.stored.SyncTimeout.String())
+
+			if tc.kind == api.SOURCETYPE_NSX_T {
+				// Ignore NSX-T inventory fields.
+				var put api.SourcePut
+				require.NoError(t, json.Unmarshal(requests[1].body, &put))
+				require.Equal(t, "vc", put.Name)
+				var got api.VMwareProperties
+				require.NoError(t, json.Unmarshal(put.Properties, &got))
+				require.Equal(t, tc.want, got)
+				return
+			}
+
+			wantProperties, err := json.Marshal(tc.want)
+			require.NoError(t, err)
+			wantBody, err := json.Marshal(api.SourcePut{Name: "vc", Properties: wantProperties})
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantBody), string(requests[1].body))
+		})
+	}
+}
+
+func requireTimeoutPrompt(t *testing.T, asker *AskerMock, prefix, want string) {
+	t.Helper()
+
+	count := 0
+	for _, call := range asker.AskStringCalls() {
+		if !strings.HasPrefix(call.Question, prefix) {
+			continue
+		}
+
+		count++
+		require.Contains(t, call.Question, "[default="+want+"]")
+		require.Equalf(t, want, call.DefaultAnswer, "default for %s", prefix)
+	}
+
+	require.Equalf(t, 1, count, "number of prompts for %s", prefix)
 }

@@ -132,6 +132,11 @@ func Begin(ctx context.Context) (context.Context, transaction) {
 	return context.WithValue(ctx, tcKey{}, tc), tc
 }
 
+// InTransaction reports whether ctx carries a transaction that Begin, Do or ForceTx opened.
+func InTransaction(ctx context.Context) bool {
+	return ctx.Value(tcKey{}) != nil
+}
+
 type transactionContainer struct {
 	tx   TX
 	lock sync.Mutex

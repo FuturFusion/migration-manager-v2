@@ -9,7 +9,28 @@ var (
 	ErrNotFound              = errors.New("Not found")
 	ErrConstraintViolation   = errors.New("Constraint violation")
 	ErrOperationNotPermitted = errors.New("Operation not permitted")
+
+	// ErrWorkerEntryFailed is returned when a worker polls a queue entry in ERROR.
+	ErrWorkerEntryFailed = fmt.Errorf("The queue entry of this worker has failed: %w", ErrOperationNotPermitted)
+
+	// ErrEntryBusy means that another operation owns the instance or its queue entry for now; the caller can try again.
+	ErrEntryBusy = errors.New("Entry busy")
+
+	// ErrIncludeExpressionEvaluation marks a compiled expression that failed to produce a boolean.
+	ErrIncludeExpressionEvaluation = errors.New("Include expression evaluation failed")
+
+	// ErrConstraintEvaluation marks a window refusal caused by a constraint evaluation failure.
+	ErrConstraintEvaluation = errors.New("Constraint evaluation failed")
 )
+
+type includeExpressionEvaluationError struct {
+	error
+	nonBoolean bool
+}
+
+func (includeExpressionEvaluationError) Unwrap() error {
+	return ErrIncludeExpressionEvaluation
+}
 
 type ErrValidation string
 
@@ -62,4 +83,5 @@ const (
 	DISABLEDREASON_VERIFYING_BACKGROUND_IMPORT   DisabledReason = "Verifying background import"
 	DISABLEDREASON_UNSUPPORTED_BACKGROUND_IMPORT DisabledReason = "Unsupported background import"
 	DISABLEDREASON_UNSUPPORTED_DISK_SNAPSHOT     DisabledReason = "Unsupported disk snapshot"
+	DISABLEDREASON_EXISTING_SNAPSHOTS            DisabledReason = "Existing snapshots"
 )

@@ -29,7 +29,7 @@ var instancesCmd = APIEndpoint{
 var instanceCmd = APIEndpoint{
 	Path: "instances/{uuid}",
 
-	Get: APIEndpointAction{Handler: instanceGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: TokenAuthenticate},
+	Get: APIEndpointAction{Handler: instanceGet, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanView), Authenticator: workerPathAuthenticate},
 }
 
 var instanceOverrideCmd = APIEndpoint{
@@ -363,10 +363,6 @@ func instanceOverrideGet(d *Daemon, r *http.Request) response.Response {
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceOverridePut(d *Daemon, r *http.Request) response.Response {
-	// Exclusively grab the worker lock so migration actions don't interfere.
-	workerLock.Lock()
-	defer workerLock.Unlock()
-
 	UUIDString := r.PathValue("uuid")
 
 	UUID, err := uuid.Parse(UUIDString)
@@ -374,12 +370,16 @@ func instanceOverridePut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// Decode into the existing instance override.
+	// Decode into the existing instance override. A slow client must not hold the worker lock meanwhile.
 	var override api.InstanceOverride
 	err = json.NewDecoder(r.Body).Decode(&override)
 	if err != nil {
 		return response.BadRequest(err)
 	}
+
+	// Exclusively grab the worker lock so migration actions don't interfere.
+	workerLock.Lock()
+	defer workerLock.Unlock()
 
 	ctx, trans := transaction.Begin(r.Context())
 	defer func() {
@@ -558,6 +558,8 @@ func instanceDumpPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	defer disconnectSource(ctx, s, "an instance dump")
 
 	dump, err := s.DumpVM(ctx, instance.UUID)
 	if err != nil {

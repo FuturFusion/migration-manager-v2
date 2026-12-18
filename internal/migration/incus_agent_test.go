@@ -66,7 +66,7 @@ func TestIncusAgentPolicyUpdates(t *testing.T) {
 				UpdateFunc:              func(ctx context.Context, in migration.Instance) error { return nil },
 			}
 
-			instanceSvc := migration.NewInstanceService(instanceRepo)
+			instanceSvc := migration.NewInstanceService(instanceRepo, migration.WithInstanceEntryOwners(nil, repo))
 			err = instanceSvc.UpdateOverride(context.Background(), uuidA, api.InstanceOverride{IncusAgent: tc.config})
 			if tc.denied {
 				require.ErrorIs(t, err, migration.ErrOperationNotPermitted)

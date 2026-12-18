@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -125,8 +126,17 @@ func (s *InternalVMwareSource) Connect(ctx context.Context) error {
 		return err
 	}
 
-	thumbprint, err := vmware.GetEndpointThumbprint(endpointURL)
+	thumbprint, err := vmware.GetEndpointThumbprint(ctx, endpointURL)
 	if err != nil {
+		// The login above succeeded, but the source is not connected, so Disconnect would not log out.
+		logoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(s.Timeout(), 10*time.Second))
+		logoutErr := s.govmomiClient.Logout(logoutCtx)
+		cancel()
+		if logoutErr != nil {
+			slog.Warn("Failed to log out after a failed connection", slog.String("source", s.Name), slog.Any("error", logoutErr))
+		}
+
+		s.govmomiClient = nil
 		return err
 	}
 
@@ -141,8 +151,10 @@ func (s *InternalVMwareSource) Connect(ctx context.Context) error {
 
 func (s *InternalVMwareSource) DoBasicConnectivityCheck() (api.ExternalConnectivityStatus, *x509.Certificate) {
 	status, cert := util.DoBasicConnectivityCheck(s.Endpoint, s.TrustedServerCertificateFingerprint, s.TrustedServerCACertificates)
-	if cert != nil && s.ServerCertificate == nil {
-		// We got an untrusted certificate; if one hasn't already been set, add it to this source.
+
+	// A certificate that the trusted fingerprint approved (status OK) replaces an older one, so that the Connect of this
+	// check uses it; any other presented certificate is only recorded when none is set.
+	if cert != nil && (s.ServerCertificate == nil || status == api.EXTERNALCONNECTIVITYSTATUS_OK) {
 		s.ServerCertificate = cert.Raw
 	}
 
@@ -154,15 +166,33 @@ func (s *InternalVMwareSource) Disconnect(ctx context.Context) error {
 		return fmt.Errorf("Not connected to endpoint %q", s.Endpoint)
 	}
 
+	// The source is disconnected also when the logout fails: the keepalive has stopped before the logout request.
 	err := s.govmomiClient.Logout(ctx)
-	if err != nil {
-		return err
-	}
-
 	s.govmomiClient = nil
 	s.unsetVDDKConfig()
 	s.isConnected = false
-	return nil
+	return err
+}
+
+// Close logs out of a connected source. The connection test of the source service calls it after Connect.
+func (s *InternalVMwareSource) Close() {
+	if !s.isConnected {
+		return
+	}
+
+	ctx, cancel := s.logoutContext(context.Background())
+	defer cancel()
+
+	err := s.Disconnect(ctx)
+	if err != nil {
+		slog.Warn("Failed to log out after the connection test", slog.String("source", s.Name), slog.Any("error", err))
+	}
+}
+
+// logoutContext returns a context for a logout or a release that is not cancelled with ctx and ends after at most
+// 10 seconds.
+func (s *InternalVMwareSource) logoutContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), min(s.Timeout(), 10*time.Second))
 }
 
 func (s *InternalVMwareSource) WithAdditionalRootCertificate(rootCert *x509.Certificate) {
@@ -200,7 +230,74 @@ func (s *InternalVMwareSource) GetNSXManagerIP(ctx context.Context) (string, err
 
 func IsVMwareNotFoundErr(err error) bool {
 	var notFoundErr *find.NotFoundError
-	return err != nil && errors.As(err, &notFoundErr)
+	return err != nil && (errors.Is(err, errVMNotFound) || errors.As(err, &notFoundErr))
+}
+
+var (
+	// errVMNotFound marks an instance UUID that no VM of the source has.
+	errVMNotFound = errors.New("No VM found")
+
+	// errVMAmbiguous marks an instance UUID that more than one VM of the source has.
+	errVMAmbiguous = errors.New("More than one VM found")
+)
+
+// resolveVMByInstanceUUID returns the one VM of the source with the instance UUID. It never selects a VM by name or
+// inventory path, and it refuses when no VM or more than one VM has the UUID.
+func (s *InternalVMwareSource) resolveVMByInstanceUUID(ctx context.Context, id uuid.UUID) (*object.VirtualMachine, error) {
+	refs, err := object.NewSearchIndex(s.govmomiClient.Client).FindAllByUuid(ctx, nil, id.String(), true, ptr.To(true))
+	if err != nil {
+		return nil, fmt.Errorf("Failed to find VM with instance UUID %q on source %q: %w", id, s.Name, err)
+	}
+
+	switch len(refs) {
+	case 0:
+		return nil, fmt.Errorf("%w with instance UUID %q on source %q", errVMNotFound, id, s.Name)
+	case 1:
+	default:
+		return nil, fmt.Errorf("%w with instance UUID %q on source %q (%d matches); refusing to act on any of them", errVMAmbiguous, id, s.Name, len(refs))
+	}
+
+	vm, ok := refs[0].(*object.VirtualMachine)
+	if !ok {
+		return nil, fmt.Errorf("Object with instance UUID %q on source %q is not a virtual machine", id, s.Name)
+	}
+
+	return vm, nil
+}
+
+// IncompleteInventoryError reports VMs that GetAllVMs listed but could not import.
+// GetAllVMs returns it together with the instances, networks and warnings that it did import.
+type IncompleteInventoryError struct {
+	// SourceSpecificIDs holds the managed object references of the VMs that failed to import.
+	SourceSpecificIDs map[string]struct{}
+}
+
+func (e *IncompleteInventoryError) Error() string {
+	return fmt.Sprintf("Failed to import %d VMs from the source", len(e.SourceSpecificIDs))
+}
+
+// managedObject is a finder result with a managed object reference.
+type managedObject interface {
+	Reference() types.ManagedObjectReference
+}
+
+// uniqueRefs returns the items without repeated managed objects (same type and value), keeping the first occurrence
+// and the order. It returns a new slice and never changes items.
+func uniqueRefs[T managedObject](items []T) []T {
+	seen := make(map[types.ManagedObjectReference]bool, len(items))
+	unique := make([]T, 0, len(items))
+	for _, item := range items {
+		ref := item.Reference()
+		key := types.ManagedObjectReference{Type: ref.Type, Value: ref.Value}
+		if seen[key] {
+			continue
+		}
+
+		seen[key] = true
+		unique = append(unique, item)
+	}
+
+	return unique
 }
 
 func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs ...string) (migration.Instances, migration.Networks, migration.Warnings, error) {
@@ -217,7 +314,7 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 
 	vmRefs := []*object.VirtualMachine{}
 	netRefs := []object.NetworkReference{}
-	var numDatastores int
+	datastoreRefs := []*object.Datastore{}
 	for _, p := range paths {
 		var notFoundErr *find.NotFoundError
 		log.Debug("Fetching VMs from source")
@@ -225,6 +322,19 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 		if err != nil {
 			if !errors.As(err, &notFoundErr) {
 				return nil, nil, nil, err
+			}
+
+			// The finder gives the same error for an empty path and for a path that does not exist.
+			scope := strings.TrimSuffix(p, "/...")
+			if scope != "" {
+				elems, err := finder.ManagedObjectList(ctx, scope)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("Failed to look up configured path %q: %w", scope, err)
+				}
+
+				if len(elems) == 0 {
+					return nil, nil, nil, fmt.Errorf("Configured path %q was not found on the source", scope)
+				}
 			}
 
 			log.Warn("Registered source has no VMs in path", slog.String("path", p))
@@ -252,24 +362,37 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 
 		vmRefs = append(vmRefs, pathVMs...)
 		netRefs = append(netRefs, pathNets...)
-		numDatastores += len(pathDatastores)
+		datastoreRefs = append(datastoreRefs, pathDatastores...)
 	}
 
-	if len(vmRefs) == 0 || numDatastores == 0 || len(netRefs) == 0 {
-		log.Warn("No data was imported from the source")
+	// Overlapping configured paths list the same objects more than once. netRefs keeps every entry in finder order:
+	// when different networks share an ID, a later entry decides the location, and the container view converts each
+	// network object once anyway.
+	vmRefs = uniqueRefs(vmRefs)
+	datastoreRefs = uniqueRefs(datastoreRefs)
+
+	if len(vmRefs) == 0 {
+		log.Warn("No VMs were found on the source")
 		return vms, migration.Networks{}, nil, nil
 	}
 
-	networkLocationsByID := map[string]string{}
-	for _, n := range netRefs {
-		log.Debug("Fetching additional network info", slog.String("location", n.GetInventoryPath()))
-		networkLocationsByID[parseNetworkID(ctx, n)] = n.GetInventoryPath()
+	if len(datastoreRefs) == 0 || len(netRefs) == 0 {
+		return nil, nil, nil, fmt.Errorf("Source inventory is incomplete: found %d VMs, but %d datastores and %d networks", len(vmRefs), len(datastoreRefs), len(uniqueRefs(netRefs)))
 	}
 
-	networks, err := s.getAllNetworks(ctx, networkLocationsByID)
+	// Only the reference and the inventory path of each listed network: no vCenter call per network. The finder order
+	// decides the location of an ID that several selected networks share.
+	selected := make([]selectedNetwork, 0, len(netRefs))
+	for _, n := range netRefs {
+		selected = append(selected, selectedNetwork{ref: newNetworkRef(n.Reference()), location: n.GetInventoryPath()})
+	}
+
+	networks, networkLocationsByID, networkWarnings, err := s.getAllNetworks(ctx, selected)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("Failed to get all network data: %w", err)
 	}
+
+	warnings = append(warnings, networkWarnings...)
 
 	var catMap map[string]string
 	var tc *tags.Manager
@@ -280,6 +403,17 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("Failed to login to REST API: %w", err)
 		}
+
+		// The REST session is separate from the SOAP session, so a logout of the source does not end it.
+		defer func() {
+			logoutCtx, cancel := s.logoutContext(ctx)
+			defer cancel()
+
+			err := c.Logout(logoutCtx)
+			if err != nil {
+				log.Warn("Failed to log out of the REST API", slog.Any("error", err))
+			}
+		}()
 
 		tc = tags.NewManager(c)
 		log.Debug("Fetching vCenter categories")
@@ -297,8 +431,11 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 	grp := errgroup.Group{}
 	grp.SetLimit(s.SyncLimit)
 
-	// To protect concurrent appends to vms and warnings.
+	// To protect concurrent appends to vms, warnings and failedIDs.
 	var appendMutex sync.Mutex
+
+	// The VMs that the source listed but that failed to import, for an unfiltered call.
+	failedIDs := map[string]struct{}{}
 
 	filter := map[string]bool{}
 	for _, id := range sourceSpecificIDs {
@@ -332,6 +469,9 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 				}
 
 				warnings = append(warnings, migration.NewSyncWarning(warningType, s.Name, err.Error()))
+				if len(sourceSpecificIDs) == 0 && warningType == api.InstanceImportFailed {
+					failedIDs[vm.Reference().String()] = struct{}{}
+				}
 			}
 
 			if inst != nil {
@@ -345,6 +485,15 @@ func (s *InternalVMwareSource) GetAllVMs(ctx context.Context, sourceSpecificIDs 
 	err = grp.Wait()
 	if err != nil {
 		return nil, nil, warnings, err
+	}
+
+	// When the source context ends, the remaining VMs fail one by one, so the result is not a complete inventory.
+	if ctx.Err() != nil {
+		return nil, nil, warnings, fmt.Errorf("Failed to import all VMs before the source context ended: %w", ctx.Err())
+	}
+
+	if len(failedIDs) > 0 {
+		return vms, networks, warnings, &IncompleteInventoryError{SourceSpecificIDs: failedIDs}
 	}
 
 	return vms, networks, warnings, nil
@@ -368,9 +517,9 @@ func (s *InternalVMwareSource) getVM(ctx context.Context, vm *object.VirtualMach
 		return nil, api.InstanceImportFailed, fmt.Errorf("Failed to fetch VMware properties for VM %q: %w", vm.InventoryPath, err)
 	}
 
-	// If a VM has no configuration, then it's just a stub, so skip it.
+	// A listed VM without configuration cannot be imported.
 	if vmProperties.Config == nil {
-		return nil, api.InstanceIgnored, fmt.Errorf("Not importing VM with empty source config %q", vm.InventoryPath)
+		return nil, api.InstanceImportFailed, fmt.Errorf("Not importing VM with empty source config %q", vm.InventoryPath)
 	}
 
 	// Skip VM templates.
@@ -380,12 +529,9 @@ func (s *InternalVMwareSource) getVM(ctx context.Context, vm *object.VirtualMach
 
 	vmProps, err := s.getVMProperties(vm, vmProperties, networkLocationsByID)
 	if err != nil {
-		b, marshalErr := json.Marshal(vmProperties)
-		if marshalErr == nil {
-			// Dump the VM properties to the cache dir on errors.
-			fileName := filepath.Join(util.CachePath(), strings.ReplaceAll(vm.InventoryPath, "/", "_"))
-			_ = os.WriteFile(fileName, b, 0o644)
-		}
+		// Dump the VM properties to the cache dir on errors.
+		fileName := filepath.Join(util.CachePath(), strings.ReplaceAll(vm.InventoryPath, "/", "_"))
+		_ = writeVMPropertyDump(fileName, vmProperties)
 
 		log.Error("Failed to record vm properties", slog.Any("error", err))
 
@@ -466,13 +612,29 @@ func (s *InternalVMwareSource) getVM(ctx context.Context, vm *object.VirtualMach
 	return &inst, "", nil
 }
 
-func (s *InternalVMwareSource) getAllNetworks(ctx context.Context, networkLocationsByID map[string]string) (migration.Networks, error) {
+// networkRef is the identity of a network managed object in one vCenter: its type and value.
+type networkRef struct {
+	typ   string
+	value string
+}
+
+func newNetworkRef(ref types.ManagedObjectReference) networkRef {
+	return networkRef{typ: ref.Type, value: ref.Value}
+}
+
+// selectedNetwork is a network that the configured paths list, with its inventory path.
+type selectedNetwork struct {
+	ref      networkRef
+	location string
+}
+
+func (s *InternalVMwareSource) getAllNetworks(ctx context.Context, selected []selectedNetwork) (migration.Networks, map[string]string, migration.Warnings, error) {
 	log := slog.With(slog.String("source", s.Name))
 
-	if len(networkLocationsByID) == 0 {
+	if len(selected) == 0 {
 		log.Warn("No networks were imported from the source")
 
-		return migration.Networks{}, nil
+		return migration.Networks{}, map[string]string{}, nil, nil
 	}
 
 	v := view.NewManager(s.govmomiClient.Client)
@@ -480,95 +642,214 @@ func (s *InternalVMwareSource) getAllNetworks(ctx context.Context, networkLocati
 	log.Debug("Fetching network managed objects")
 	c, err := v.CreateContainerView(ctx, s.govmomiClient.ServiceContent.RootFolder, objType, true)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to create container view for %s: %w", s.Name, err)
+		return nil, nil, nil, fmt.Errorf("Failed to create container view for %s: %w", s.Name, err)
 	}
+
+	defer func() {
+		destroyCtx, cancel := s.logoutContext(ctx)
+		defer cancel()
+
+		err := c.Destroy(destroyCtx)
+		if err != nil {
+			log.Warn("Failed to destroy the network container view", slog.Any("error", err))
+		}
+	}()
 
 	var results []any
 	log.Debug("Retrieving additional network data")
 	err = c.Retrieve(ctx, objType, nil, &results)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to retrieve networks from %q: %w", s.Name, err)
+		return nil, nil, nil, fmt.Errorf("Failed to retrieve networks from %q: %w", s.Name, err)
+	}
+
+	return s.networksFromView(results, selected)
+}
+
+// networksFromView converts the objects of the root network view and returns the networks, the location of each
+// network ID (as VM NIC backings use it) and the warnings. Pass 1 reads the ID of every selected object, pass 2 gives
+// each ID the location of the LAST selected network with that ID in finder order, so every record and NIC with that
+// ID gets the same location, and pass 3 converts the selected objects.
+func (s *InternalVMwareSource) networksFromView(results []any, selected []selectedNetwork) (migration.Networks, map[string]string, migration.Warnings, error) {
+	networkRefs := make(map[networkRef]bool, len(selected))
+	for _, sel := range selected {
+		networkRefs[sel.ref] = true
+	}
+
+	idByRef := make(map[networkRef]string, len(selected))
+	for _, obj := range results {
+		ref, ok := networkObjectRef(obj)
+		if !ok || !networkRefs[ref] {
+			continue
+		}
+
+		id, err := networkObjectID(obj)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+
+		idByRef[ref] = id
+	}
+
+	networkLocationsByID := make(map[string]string, len(idByRef))
+	for _, sel := range selected {
+		id, ok := idByRef[sel.ref]
+		if !ok {
+			continue
+		}
+
+		networkLocationsByID[id] = sel.location
 	}
 
 	networksInUse := migration.Networks{}
+	networkWarnings := migration.Warnings{}
 	for _, obj := range results {
-		var id string
-		var netType api.NetworkType
-		var props internalAPI.VCenterNetworkProperties
-
-		switch t := obj.(type) {
-		case mo.Network:
-			id = t.Summary.GetNetworkSummary().Network.Value
-			netType = api.NETWORKTYPE_VMWARE_STANDARD
-		case mo.DistributedVirtualPortgroup:
-			id = t.Key
-			netType = api.NETWORKTYPE_VMWARE_DISTRIBUTED
-			vmwareDVS, ok := t.Config.DefaultPortConfig.(*types.VMwareDVSPortSetting)
-			if ok {
-				switch t := vmwareDVS.Vlan.(type) {
-				case *types.VmwareDistributedVirtualSwitchTrunkVlanSpec:
-					ranges := []string{}
-					for _, v := range t.VlanId {
-						ranges = append(ranges, fmt.Sprintf("%d-%d", v.Start, v.End))
-					}
-
-					if len(ranges) > 0 {
-						props.VlanRanges = ranges
-					}
-
-				case *types.VmwareDistributedVirtualSwitchVlanIdSpec:
-					props.VlanID = int(t.VlanId)
-				}
-			}
-
-			if t.Config.BackingType == "nsx" {
-				netType = api.NETWORKTYPE_VMWARE_DISTRIBUTED_NSX
-				props.SegmentPath = t.Config.SegmentId
-				if err != nil {
-					return nil, err
-				}
-
-				props.TransportZoneUUID, err = uuid.Parse(t.Config.TransportZoneUuid)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-		case mo.OpaqueNetwork:
-			id = t.Summary.(*types.OpaqueNetworkSummary).OpaqueNetworkId
-			for _, v := range t.ExtraConfig {
-				if v.GetOptionValue().Key == "com.vmware.opaquenetwork.segment.path" {
-					str, ok := v.GetOptionValue().Value.(string)
-					if !ok {
-						return nil, fmt.Errorf("Unknown network %q value for segment path: %T", id, v.GetOptionValue().Value)
-					}
-
-					props.SegmentPath = str
-					break
-				}
-			}
-
-			netType = api.NETWORKTYPE_VMWARE_NSX
+		network, warning, err := s.vcenterNetwork(obj, networkLocationsByID, networkRefs)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 
-		id = strings.ReplaceAll(id, " ", "_")
-		if networkLocationsByID[id] != "" {
-			b, err := json.Marshal(props)
-			if err != nil {
-				return nil, err
-			}
+		if warning != nil {
+			networkWarnings = append(networkWarnings, *warning)
+		}
 
-			networksInUse = append(networksInUse, migration.Network{
-				SourceSpecificID: id,
-				Type:             netType,
-				Location:         networkLocationsByID[id],
-				Source:           s.Name,
-				Properties:       b,
-			})
+		if network != nil {
+			networksInUse = append(networksInUse, *network)
 		}
 	}
 
-	return networksInUse, nil
+	return networksInUse, networkLocationsByID, networkWarnings, nil
+}
+
+// networkObjectRef returns the reference of a network object of the view; ok is false for any other object.
+func networkObjectRef(obj any) (networkRef, bool) {
+	switch t := obj.(type) {
+	case mo.Network:
+		return newNetworkRef(t.Self), true
+	case mo.DistributedVirtualPortgroup:
+		return newNetworkRef(t.Self), true
+	case mo.OpaqueNetwork:
+		return newNetworkRef(t.Self), true
+	default:
+		return networkRef{}, false
+	}
+}
+
+// networkObjectID returns the ID that VM NIC backings use for a network object of the view, with spaces replaced as in
+// the NIC properties. An opaque network without a valid summary is an error.
+func networkObjectID(obj any) (string, error) {
+	var id string
+	switch t := obj.(type) {
+	case mo.Network:
+		id = t.Summary.GetNetworkSummary().Network.Value
+	case mo.DistributedVirtualPortgroup:
+		id = t.Key
+	case mo.OpaqueNetwork:
+		summary, ok := t.Summary.(*types.OpaqueNetworkSummary)
+		if !ok || summary == nil {
+			return "", fmt.Errorf("Opaque network %q has an unexpected summary type %T", t.Name, t.Summary)
+		}
+
+		id = summary.OpaqueNetworkId
+	}
+
+	return strings.ReplaceAll(id, " ", "_"), nil
+}
+
+// vcenterNetwork converts one object of the root network view. Check its reference before reading other fields
+// so malformed data outside the configured paths cannot fail the inventory. Keep a network with a malformed
+// optional NSX value and warn about the omitted property. Omitting the network itself can cause the sync to
+// delete its stored record.
+func (s *InternalVMwareSource) vcenterNetwork(obj any, networkLocationsByID map[string]string, networkRefs map[networkRef]bool) (*migration.Network, *migration.Warning, error) {
+	ref, ok := networkObjectRef(obj)
+	if !ok || !networkRefs[ref] {
+		return nil, nil, nil
+	}
+
+	id, err := networkObjectID(obj)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var netType api.NetworkType
+	var props internalAPI.VCenterNetworkProperties
+	var missing, reason string
+
+	switch t := obj.(type) {
+	case mo.Network:
+		netType = api.NETWORKTYPE_VMWARE_STANDARD
+	case mo.DistributedVirtualPortgroup:
+		netType = api.NETWORKTYPE_VMWARE_DISTRIBUTED
+		vmwareDVS, ok := t.Config.DefaultPortConfig.(*types.VMwareDVSPortSetting)
+		if ok {
+			switch t := vmwareDVS.Vlan.(type) {
+			case *types.VmwareDistributedVirtualSwitchTrunkVlanSpec:
+				ranges := []string{}
+				for _, v := range t.VlanId {
+					ranges = append(ranges, fmt.Sprintf("%d-%d", v.Start, v.End))
+				}
+
+				if len(ranges) > 0 {
+					props.VlanRanges = ranges
+				}
+
+			case *types.VmwareDistributedVirtualSwitchVlanIdSpec:
+				props.VlanID = int(t.VlanId)
+			}
+		}
+
+		if t.Config.BackingType == "nsx" {
+			netType = api.NETWORKTYPE_VMWARE_DISTRIBUTED_NSX
+			props.SegmentPath = t.Config.SegmentId
+
+			// An empty transport zone UUID is an absent value.
+			if t.Config.TransportZoneUuid != "" {
+				zone, err := uuid.Parse(t.Config.TransportZoneUuid)
+				if err != nil {
+					missing = "NSX transport zone"
+					reason = fmt.Sprintf("the transport zone UUID %q is not valid", t.Config.TransportZoneUuid)
+				} else {
+					props.TransportZoneUUID = zone
+				}
+			}
+		}
+
+	case mo.OpaqueNetwork:
+		segmentPath, _, err := extraConfigString(t.ExtraConfig, "com.vmware.opaquenetwork.segment.path")
+		if err != nil {
+			missing = "NSX segment path"
+			reason = err.Error()
+		} else {
+			props.SegmentPath = segmentPath
+		}
+
+		netType = api.NETWORKTYPE_VMWARE_NSX
+	}
+
+	location := networkLocationsByID[id]
+	if location == "" {
+		return nil, nil, nil
+	}
+
+	b, err := json.Marshal(props)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	network := &migration.Network{
+		SourceSpecificID: id,
+		Type:             netType,
+		Location:         location,
+		Source:           s.Name,
+		Properties:       b,
+	}
+
+	if missing == "" {
+		return network, nil, nil
+	}
+
+	warning := migration.NewSyncWarning(api.NetworkImportFailed, s.Name, fmt.Sprintf("Network %q was kept without its %s: %s", location, missing, reason))
+
+	return network, &warning, nil
 }
 
 func (s *InternalVMwareSource) Dump(ctx context.Context) error {
@@ -580,7 +861,7 @@ func (s *InternalVMwareSource) Dump(ctx context.Context) error {
 		return err
 	}
 
-	err = os.MkdirAll(dumpDir, 0o755)
+	err = os.MkdirAll(dumpDir, 0o700)
 	if err != nil {
 		return err
 	}
@@ -608,6 +889,7 @@ func (s *InternalVMwareSource) Dump(ctx context.Context) error {
 		vmRefs = append(vmRefs, pathVMs...)
 	}
 
+	vmRefs = uniqueRefs(vmRefs)
 	if len(vmRefs) == 0 {
 		return fmt.Errorf("No VMs found on the source")
 	}
@@ -640,15 +922,8 @@ func (s *InternalVMwareSource) Dump(ctx context.Context) error {
 			continue
 		}
 
-		b, err := json.Marshal(vmProperties)
-		if err != nil {
-			log.Error("Failed to parse VM properties", slog.Any("error", err))
-			continue
-		}
-
-		// Dump the VM properties to the cache dir on errors.
 		fileName := filepath.Join(dumpDir, strings.ReplaceAll(vm.InventoryPath, "/", "_"))
-		err = os.WriteFile(fileName, b, 0o644)
+		err = writeVMPropertyDump(fileName, vmProperties)
 		if err != nil {
 			log.Error("Failed to write VM properties", slog.Any("error", err))
 			continue
@@ -664,14 +939,9 @@ type RawVMwareVM = mo.VirtualMachine
 func (s *InternalVMwareSource) DumpVM(ctx context.Context, id uuid.UUID) (vm RawVMwareVM, err error) {
 	log := slog.With(slog.String("source", s.Name), slog.String("uuid", id.String()))
 
-	obj, err := object.NewSearchIndex(s.govmomiClient.Client).FindByUuid(ctx, nil, id.String(), true, ptr.To(true))
+	vmObj, err := s.resolveVMByInstanceUUID(ctx, id)
 	if err != nil {
-		return vm, fmt.Errorf("Failed to find VM with UUID %q: %w", id, err)
-	}
-
-	vmObj, ok := obj.(*object.VirtualMachine)
-	if !ok {
-		return vm, fmt.Errorf("Object with UUID %q is not a virtual machine", id)
+		return vm, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, s.SyncTimeout.Duration)
@@ -688,17 +958,12 @@ func (s *InternalVMwareSource) DumpVM(ctx context.Context, id uuid.UUID) (vm Raw
 }
 
 // EnableBackgroundImport powers off the VM, deletes all snapshots, then turns on change tracking and powers back on the VM, if it was initially powered on.
-func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instUUID uuid.UUID) error {
+func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instUUID uuid.UUID) (retErr error) {
 	log := slog.With(slog.String("method", "EnableBackgroundImport"), slog.String("uuid", instUUID.String()))
 
-	obj, err := object.NewSearchIndex(s.govmomiClient.Client).FindByUuid(ctx, nil, instUUID.String(), true, ptr.To(true))
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
 		return err
-	}
-
-	vm, ok := obj.(*object.VirtualMachine)
-	if !ok {
-		return fmt.Errorf("Object with UUID %q is not a virtual machine", instUUID)
 	}
 
 	var props mo.VirtualMachine
@@ -712,72 +977,42 @@ func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instU
 		return nil
 	}
 
-	log.Debug("Powering Off VM")
-	err = s.powerOffVM(ctx, vm)
-	if err != nil {
-		return fmt.Errorf("Failed to power off VM %q: %w", instUUID, err)
-	}
-
 	// Compile keys for every supported disk on every controller.
-	controllerKeys := []string{}
-	for _, dev := range props.Config.Hardware.Device {
-		disk, ok := dev.(*types.VirtualDisk)
-		if !ok {
-			continue
-		}
-
-		diskName, _, err := vmware.IsSupportedDisk(disk)
-		if err != nil {
-			log.Info("Skipping unsupported disk", slog.String("disk", diskName), slog.Any("error", err))
-			continue
-		}
-
-		key := disk.ControllerKey
-		y := disk.UnitNumber
-		if y == nil {
-			log.Warn("Skipping disk with no unit number", slog.String("disk", diskName))
-			continue
-		}
-
-		var x *int32
-		for _, dev := range props.Config.Hardware.Device {
-			if dev.GetVirtualDevice().Key != key {
-				continue
-			}
-
-			var ctl types.VirtualController
-			switch d := dev.(type) {
-			case *types.VirtualLsiLogicController:
-				ctl = d.VirtualController
-			case *types.VirtualLsiLogicSASController:
-				ctl = d.VirtualController
-			case *types.VirtualSCSIController:
-				ctl = d.VirtualController
-			case *types.ParaVirtualSCSIController:
-				ctl = d.VirtualController
-			default:
-				log.Warn("Skipping unknown controller type", slog.String("type", fmt.Sprintf("%T", d)))
-				continue
-			}
-
-			if ctl.Key == key {
-				x = &ctl.BusNumber
-				break
-			}
-		}
-
-		if x == nil {
-			log.Warn("Unable to determine disk controller")
-			continue
-		}
-
-		newKey := fmt.Sprintf("scsi%d:%d.ctkEnabled", *x, *y)
-		controllerKeys = append(controllerKeys, newKey)
+	controllerKeys, err := changeTrackingKeys(props.Config.Hardware.Device)
+	if err != nil {
+		return fmt.Errorf("Cannot enable background import for VM %q: %w", instUUID, err)
 	}
 
 	if len(controllerKeys) == 0 {
 		log.Info("Unable to determine if any disks are eligible for change tracking")
 		return nil
+	}
+
+	// Restore the original power state on every exit after the power-off, also when the caller's context ends.
+	state := props.Summary.Runtime.PowerState
+	switch state {
+	case types.VirtualMachinePowerStatePoweredOn:
+		defer func() {
+			powerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+			defer cancel()
+
+			log.Debug("Powering on VM")
+			err := s.powerOnVM(powerCtx, vm)
+			if err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("Failed to power on VM %q again: %w", instUUID, err))
+			}
+		}()
+
+	case types.VirtualMachinePowerStatePoweredOff:
+		// Leave the VM powered off.
+	default:
+		return fmt.Errorf("Cannot enable background import for VM %q in power state %q", instUUID, state)
+	}
+
+	log.Debug("Powering Off VM")
+	err = s.powerOffVM(ctx, vm)
+	if err != nil {
+		return fmt.Errorf("Failed to power off VM %q: %w", instUUID, err)
 	}
 
 	log.Debug("Removing all existing snapshots")
@@ -791,9 +1026,11 @@ func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instU
 		return fmt.Errorf("Failed to wait for snapshot removal task for VM %q: %w", instUUID, err)
 	}
 
+	// Reset only the keys that are enabled again below, so that disks this function does not handle keep their setting.
+	controllerKeys = append(controllerKeys, "ctkEnabled")
 	newCfg := []types.BaseOptionValue{}
 	for _, cfg := range props.Config.ExtraConfig {
-		if strings.HasSuffix(cfg.GetOptionValue().Key, "ctkEnabled") {
+		if slices.Contains(controllerKeys, cfg.GetOptionValue().Key) {
 			log.Debug("Disabling existing key", slog.String("key", cfg.GetOptionValue().Key))
 			newCfg = append(newCfg, &types.OptionValue{Key: cfg.GetOptionValue().Key, Value: "FALSE"})
 		}
@@ -812,7 +1049,6 @@ func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instU
 		}
 	}
 
-	controllerKeys = append(controllerKeys, "ctkEnabled")
 	newCfg = []types.BaseOptionValue{}
 	for _, c := range controllerKeys {
 		log.Debug("Applying new key", slog.String("key", c))
@@ -829,17 +1065,89 @@ func (s *InternalVMwareSource) EnableBackgroundImport(ctx context.Context, instU
 		return err
 	}
 
-	if props.Summary.Runtime.PowerState == types.VirtualMachinePowerStatePoweredOn {
-		log.Debug("Powering on VM")
-		return s.powerOnVM(ctx, vm)
+	// VMware can ignore an extra config value without an error, so check that every key is now enabled.
+	var updated mo.VirtualMachine
+	err = vm.Properties(ctx, vm.Reference(), []string{"config.extraConfig"}, &updated)
+	if err != nil {
+		return fmt.Errorf("Failed to read the change tracking keys of VM %q: %w", instUUID, err)
+	}
+
+	values := map[string]string{}
+	if updated.Config != nil {
+		for _, cfg := range updated.Config.ExtraConfig {
+			value, ok := cfg.GetOptionValue().Value.(string)
+			if ok {
+				values[cfg.GetOptionValue().Key] = value
+			}
+		}
+	}
+
+	for _, key := range controllerKeys {
+		if !strings.EqualFold(values[key], "TRUE") {
+			return fmt.Errorf("Change tracking key %q of VM %q is not enabled after the update", key, instUUID)
+		}
 	}
 
 	return nil
 }
 
+// changeTrackingKeys returns the change tracking key of every disk that can be migrated, for example "scsi0:0.ctkEnabled".
+// It refuses a supported disk whose controller or unit number it cannot determine.
+func changeTrackingKeys(devices []types.BaseVirtualDevice) ([]string, error) {
+	controllers := map[int32]types.BaseVirtualDevice{}
+	for _, dev := range devices {
+		_, ok := dev.(types.BaseVirtualController)
+		if ok {
+			controllers[dev.GetVirtualDevice().Key] = dev
+		}
+	}
+
+	keys := []string{}
+	for _, dev := range devices {
+		disk, ok := dev.(*types.VirtualDisk)
+		if !ok {
+			continue
+		}
+
+		diskName, _, err := vmware.IsSupportedDisk(disk)
+		if err != nil {
+			slog.Info("Skipping unsupported disk", slog.String("disk", diskName), slog.Any("error", err))
+			continue
+		}
+
+		if disk.UnitNumber == nil {
+			return nil, fmt.Errorf("Disk %q has no unit number", diskName)
+		}
+
+		ctl, ok := controllers[disk.ControllerKey]
+		if !ok {
+			return nil, fmt.Errorf("Controller %d of disk %q was not found", disk.ControllerKey, diskName)
+		}
+
+		var prefix string
+		switch ctl.(type) {
+		case types.BaseVirtualSCSIController:
+			prefix = "scsi"
+		case types.BaseVirtualSATAController:
+			prefix = "sata"
+		case *types.VirtualNVMEController:
+			prefix = "nvme"
+		case *types.VirtualIDEController:
+			prefix = "ide"
+		default:
+			return nil, fmt.Errorf("Disk %q is on an unsupported controller type %T", diskName, ctl)
+		}
+
+		bus := ctl.(types.BaseVirtualController).GetVirtualController().BusNumber
+		keys = append(keys, fmt.Sprintf("%s%d:%d.ctkEnabled", prefix, bus, *disk.UnitNumber))
+	}
+
+	return keys, nil
+}
+
 // GetBackgroundImport returns the background import support property of an instance by its UUID.
 func (s *InternalVMwareSource) GetBackgroundImport(ctx context.Context, instUUID uuid.UUID) (bool, error) {
-	obj, err := object.NewSearchIndex(s.govmomiClient.Client).FindByUuid(ctx, nil, instUUID.String(), true, ptr.To(true))
+	vmObj, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
 		return false, err
 	}
@@ -855,7 +1163,7 @@ func (s *InternalVMwareSource) GetBackgroundImport(ctx context.Context, instUUID
 	}
 
 	var vm mo.VirtualMachine
-	err = object.NewVirtualMachine(s.govmomiClient.Client, obj.Reference()).Properties(ctx, obj.Reference(), []string{info.Key}, &vm)
+	err = vmObj.Properties(ctx, vmObj.Reference(), []string{info.Key}, &vm)
 	if err != nil {
 		return false, err
 	}
@@ -868,14 +1176,6 @@ func (s *InternalVMwareSource) GetBackgroundImport(ctx context.Context, instUUID
 func (s *InternalVMwareSource) VerifyBackgroundImport(ctx context.Context, instances migration.Instances) (migration.Instances, error) {
 	log := slog.With(slog.String("source", s.Name))
 	log.Info("Verifying background import support")
-
-	finder := find.NewFinder(s.govmomiClient.Client)
-	paths := []string{"/..."}
-	datastores := []*object.Datastore{}
-
-	if len(s.Datacenters) > 0 {
-		paths = s.Datacenters
-	}
 
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout())
 	defer cancel()
@@ -901,21 +1201,6 @@ func (s *InternalVMwareSource) VerifyBackgroundImport(ctx context.Context, insta
 		return nil, nil
 	}
 
-	for _, p := range paths {
-		var notFoundErr *find.NotFoundError
-		log.Debug("Fetching datastores from source")
-		pathDatastores, err := finder.DatastoreList(ctx, p)
-		if err != nil {
-			if !errors.As(err, &notFoundErr) {
-				return nil, err
-			}
-
-			log.Warn("Registered source has no datastores in path", slog.String("path", p))
-		}
-
-		datastores = append(datastores, pathDatastores...)
-	}
-
 	updatedInstances := migration.Instances{}
 	for _, inst := range instances {
 		candidateDisks, ok := candidateInsts[inst.UUID]
@@ -923,33 +1208,41 @@ func (s *InternalVMwareSource) VerifyBackgroundImport(ctx context.Context, insta
 			continue
 		}
 
-		var updated bool
-		for i, disk := range inst.Properties.Disks {
+		// When the overall time limit ends, the remaining VMs are checked next time.
+		if ctx.Err() != nil {
+			break
+		}
+
+		log := log.With(slog.String("location", inst.Properties.Location))
+
+		// Only the datastores of the VM itself: datastore names are unique per datacenter, but not across datacenters.
+		lookupCtx, lookupCancel := context.WithTimeout(ctx, s.SyncTimeout.Duration)
+		datastores, err := s.vmDatastores(lookupCtx, inst.UUID)
+		lookupCancel()
+		if err != nil {
+			log.Warn("Failed to find the datastores of the VM, background import support stays unverified", slog.Any("error", err))
+			continue
+		}
+
+		// Set the flags on a copy: the caller's instance must not change unless the outcome for the VM is final.
+		disks := slices.Clone(inst.Properties.Disks)
+		final := true
+		for i, disk := range disks {
 			_, ok := candidateDisks[disk.Name]
 			if !ok {
 				continue
 			}
 
-			var datastore *object.Datastore
-			var diskPath string
-			for _, store := range datastores {
-				name := filepath.Base(store.InventoryPath)
-				path, ok := strings.CutPrefix(disk.Name, "["+name+"] ")
-				if ok {
-					datastore = store
-					diskPath = path
-					break
-				}
+			var dsPath object.DatastorePath
+			diskPath, isVMDK := "", false
+			if dsPath.FromString(disk.Name) {
+				diskPath, isVMDK = strings.CutSuffix(dsPath.Path, ".vmdk")
 			}
 
-			diskPath, ok = strings.CutSuffix(diskPath, ".vmdk")
-			if !ok {
-				continue
-			}
-
-			if datastore == nil {
-				log.Warn("Failed to find datastore for disk", slog.String("disk", disk.Name))
-				// This might be a permission error that is fixable, therefore don't disable background import so we can check again later.
+			datastore, found := datastores[dsPath.Datastore]
+			if !isVMDK || !found {
+				log.Warn("Failed to find datastore for disk, background import support stays unverified", slog.String("disk", disk.Name))
+				final = false
 				break
 			}
 
@@ -957,55 +1250,177 @@ func (s *InternalVMwareSource) VerifyBackgroundImport(ctx context.Context, insta
 			log.Debug("Fetching datastore file", slog.String("disk", disk.Name), slog.String("file", ctkFile))
 
 			// Use the per VM sync timeout as checking the datastore is an expensive call.
-			ctx, cancel := context.WithTimeout(ctx, s.SyncTimeout.Duration)
-			_, err := datastore.Stat(ctx, ctkFile)
-			cancel()
+			statCtx, statCancel := context.WithTimeout(ctx, s.SyncTimeout.Duration)
+			_, err := datastore.Stat(statCtx, ctkFile)
+			statCancel()
 			if err != nil {
-				log.Warn("Failed to find ctk file in datastore", slog.String("disk", disk.Name), slog.String("datastore", datastore.InventoryPath), slog.String("file", ctkFile), slog.Any("error", err))
-
-				// If we didn't get a context timeout, assume the query succeeded but failed to find the ctk file.
-				// So we should disable background import for this VM because it's not fully supported.
-				if !errors.Is(err, context.DeadlineExceeded) {
+				// Only a search that found no ctk file proves that the disk has no change tracking.
+				var missing object.DatastoreNoSuchFileError
+				if errors.As(err, &missing) {
+					log.Warn("Disk has no ctk file, background import is not supported", slog.String("disk", disk.Name), slog.String("datastore", datastore.InventoryPath), slog.String("file", ctkFile))
 					inst.Properties.BackgroundImport = false
-					updated = true
+				} else {
+					log.Warn("Failed to check the ctk file, background import support stays unverified", slog.String("disk", disk.Name), slog.String("datastore", datastore.InventoryPath), slog.String("file", ctkFile), slog.Any("error", err))
+					final = false
 				}
 
 				break
 			}
 
-			inst.Properties.Disks[i].BackgroundImportVerified = true
-			updated = true
+			disks[i].BackgroundImportVerified = true
 		}
 
-		if updated {
-			updatedInstances = append(updatedInstances, inst)
+		if !final {
+			continue
 		}
+
+		inst.Properties.Disks = disks
+		updatedInstances = append(updatedInstances, inst)
+	}
+
+	err := ctx.Err()
+	if errors.Is(err, context.Canceled) {
+		return nil, err
+	}
+
+	if err != nil {
+		log.Warn("Background import verification is incomplete, the remaining VMs are checked next time", slog.Any("error", err))
 	}
 
 	return updatedInstances, nil
 }
 
-func (s *InternalVMwareSource) DeleteVMSnapshot(ctx context.Context, vmName string, snapshotName string) error {
-	vm, err := s.getVMReference(ctx, vmName)
+// vmDatastores returns the datastores that the VM with the given instance UUID uses, by name.
+func (s *InternalVMwareSource) vmDatastores(ctx context.Context, instUUID uuid.UUID) (map[string]*object.Datastore, error) {
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	snapshotRef, _ := vm.FindSnapshot(ctx, snapshotName)
-	if snapshotRef == nil {
-		return nil
-	}
-
-	_, err = vm.RemoveSnapshot(ctx, snapshotRef.Value, false, ptr.To(true))
+	var props mo.VirtualMachine
+	err = vm.Properties(ctx, vm.Reference(), []string{"datastore"}, &props)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
+	stores := []mo.Datastore{}
+	if len(props.Datastore) > 0 {
+		err = property.DefaultCollector(s.govmomiClient.Client).Retrieve(ctx, props.Datastore, []string{"name"}, &stores)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	datastores := make(map[string]*object.Datastore, len(stores))
+	for _, store := range stores {
+		datastore := object.NewDatastore(s.govmomiClient.Client, store.Reference())
+
+		// Name and Path of the datastore use its inventory path, so a relative file path gets the "[name]" prefix.
+		datastore.InventoryPath = store.Name
+		datastores[store.Name] = datastore
+	}
+
+	return datastores, nil
 }
 
-func (s *InternalVMwareSource) IsRunning(ctx context.Context, vmLocation string) (bool, error) {
-	vm, err := s.getVMReference(ctx, vmLocation)
+func (s *InternalVMwareSource) DeleteVMSnapshot(ctx context.Context, instUUID uuid.UUID, snapshotName string) error {
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
+	if err != nil {
+		return err
+	}
+
+	return vmware.RemoveSnapshots(ctx, vm, snapshotName)
+}
+
+// GetVMHosts returns the managed object ID of the ESXi host of each given VM, keyed by the source specific ID of the VM.
+// It reads the hosts of all VMs with one property request. If a VM no longer exists, that request fails as a whole, and
+// the VMs are read one by one instead.
+func (s *InternalVMwareSource) GetVMHosts(ctx context.Context, sourceSpecificIDs []string) (map[string]string, error) {
+	idsByValue := make(map[string]string, len(sourceSpecificIDs))
+	refs := make([]types.ManagedObjectReference, 0, len(sourceSpecificIDs))
+	for _, id := range sourceSpecificIDs {
+		var ref types.ManagedObjectReference
+		if !ref.FromString(id) || ref.Type != "VirtualMachine" || ref.Value == "" {
+			continue
+		}
+
+		_, ok := idsByValue[ref.Value]
+		if ok {
+			continue
+		}
+
+		idsByValue[ref.Value] = id
+		refs = append(refs, ref)
+	}
+
+	hosts := make(map[string]string, len(refs))
+	if len(refs) == 0 {
+		return hosts, nil
+	}
+
+	addHosts := func(vms []mo.VirtualMachine) {
+		for _, vm := range vms {
+			id, ok := idsByValue[vm.Self.Value]
+			if ok && vm.Runtime.Host != nil && vm.Runtime.Host.Value != "" {
+				hosts[id] = vm.Runtime.Host.Value
+			}
+		}
+	}
+
+	collector := property.DefaultCollector(s.govmomiClient.Client)
+
+	for {
+		var vms []mo.VirtualMachine
+		err := collector.Retrieve(ctx, refs, []string{"runtime.host"}, &vms)
+		if err == nil {
+			addHosts(vms)
+			return hosts, nil
+		}
+
+		if !fault.Is(err, &types.ManagedObjectNotFound{}) {
+			return nil, fmt.Errorf("Failed to read the hosts of %d VMs: %w", len(refs), err)
+		}
+
+		// The fault names the VM that no longer exists: leave it out and ask again, so that a removed VM costs one more
+		// request, not one request per VM. If the fault names no VM of the request, read the VMs one by one.
+		var notFound *types.ManagedObjectNotFound
+		_, ok := fault.As(err, &notFound)
+		if !ok || notFound == nil {
+			break
+		}
+
+		index := slices.IndexFunc(refs, func(ref types.ManagedObjectReference) bool {
+			return ref.Type == notFound.Obj.Type && ref.Value == notFound.Obj.Value
+		})
+		if index < 0 {
+			break
+		}
+
+		refs = slices.Delete(refs, index, index+1)
+		if len(refs) == 0 {
+			return hosts, nil
+		}
+	}
+
+	for _, ref := range refs {
+		var vm mo.VirtualMachine
+		err := collector.RetrieveOne(ctx, ref, []string{"runtime.host"}, &vm)
+		if err != nil {
+			if fault.Is(err, &types.ManagedObjectNotFound{}) {
+				continue
+			}
+
+			return nil, fmt.Errorf("Failed to read the host of VM %q: %w", ref.Value, err)
+		}
+
+		addHosts([]mo.VirtualMachine{vm})
+	}
+
+	return hosts, nil
+}
+
+func (s *InternalVMwareSource) IsRunning(ctx context.Context, instUUID uuid.UUID) (bool, error) {
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
 		return false, err
 	}
@@ -1019,8 +1434,8 @@ func (s *InternalVMwareSource) IsRunning(ctx context.Context, vmLocation string)
 	return state == types.VirtualMachinePowerStatePoweredOn, nil
 }
 
-func (s *InternalVMwareSource) PowerOnVM(ctx context.Context, vmLocation string) error {
-	vm, err := s.getVMReference(ctx, vmLocation)
+func (s *InternalVMwareSource) PowerOnVM(ctx context.Context, instUUID uuid.UUID) error {
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
 		return err
 	}
@@ -1074,8 +1489,8 @@ func (s *InternalVMwareSource) powerOnVM(ctx context.Context, vm *object.Virtual
 	return nil
 }
 
-func (s *InternalVMwareSource) PowerOffVM(ctx context.Context, vmName string) error {
-	vm, err := s.getVMReference(ctx, vmName)
+func (s *InternalVMwareSource) PowerOffVM(ctx context.Context, instUUID uuid.UUID) error {
+	vm, err := s.resolveVMByInstanceUUID(ctx, instUUID)
 	if err != nil {
 		return err
 	}
@@ -1084,8 +1499,12 @@ func (s *InternalVMwareSource) PowerOffVM(ctx context.Context, vmName string) er
 }
 
 func (s *InternalVMwareSource) powerOffVM(ctx context.Context, vm *object.VirtualMachine) error {
+	// The source connection timeout limits the shutdown attempt if the guest ignores the request.
+	attemptCtx, cancel := context.WithTimeout(ctx, s.connectionTimeout)
+	defer cancel()
+
 	// Get the VM's current power state.
-	state, err := vm.PowerState(ctx)
+	state, err := vm.PowerState(attemptCtx)
 	if err != nil {
 		return err
 	}
@@ -1099,26 +1518,31 @@ func (s *InternalVMwareSource) powerOffVM(ctx context.Context, vm *object.Virtua
 	// In such cases, if we return an error, we should re-check the VM state before erroring out.
 	tryShutdown := func() error {
 		// Attempt a clean shutdown if guest tools are installed in the VM.
-		err = vm.ShutdownGuest(ctx)
+		err = vm.ShutdownGuest(attemptCtx)
 		if err != nil {
 			if !fault.Is(err, &types.ToolsUnavailable{}) {
 				return fmt.Errorf("Failed to shutdown guest: %w", err)
 			}
 
 			// If guest tools aren't available, fall back to hard power off.
-			task, err := vm.PowerOff(ctx)
+			task, err := vm.PowerOff(attemptCtx)
 			if err != nil {
 				return fmt.Errorf("Failed to power off VM: %w", err)
 			}
 
-			err = task.Wait(ctx)
+			err = task.Wait(attemptCtx)
 			if err != nil {
 				return fmt.Errorf("Failed to wait for power-off task: %w", err)
 			}
 		}
 
 		// Wait until the VM has powered off.
-		err = vm.WaitForPowerState(ctx, types.VirtualMachinePowerStatePoweredOff)
+		err = vm.WaitForPowerState(attemptCtx, types.VirtualMachinePowerStatePoweredOff)
+		if err == nil {
+			// govmomi can return nil for a cancelled wait (property/collector.go:284-290).
+			err = attemptCtx.Err()
+		}
+
 		if err != nil {
 			return fmt.Errorf("Failed to wait for VM to confirm off state: %w", err)
 		}
@@ -1128,6 +1552,9 @@ func (s *InternalVMwareSource) powerOffVM(ctx context.Context, vm *object.Virtua
 
 	err = tryShutdown()
 	if err != nil {
+		// Decide before the check below whether the time limit of the shutdown ended while the caller still waits.
+		timedOut := attemptCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+
 		// There appears to be a race on the VMware side where a VM will be internally considered "off" but the VM power state checked below will not reflect this.
 		// It is not sufficient to just check against all running tasks, as the corresponding task has already completed too.
 		if strings.HasSuffix(err.Error(), "The attempted operation cannot be performed in the current state (Powered off)") {
@@ -1135,25 +1562,24 @@ func (s *InternalVMwareSource) powerOffVM(ctx context.Context, vm *object.Virtua
 		}
 
 		// Check the power state again in case we got turned off by another task already.
-		state, err2 := vm.PowerState(ctx)
+		checkCtx, checkCancel := context.WithTimeout(ctx, s.connectionTimeout)
+		defer checkCancel()
+
+		state, err2 := vm.PowerState(checkCtx)
 		if err2 != nil {
 			slog.Error("Failed to check power state", slog.Any("error", err2))
-			return err
+		} else if state == types.VirtualMachinePowerStatePoweredOff {
+			return nil
 		}
 
-		if state == types.VirtualMachinePowerStatePoweredOff {
-			return nil
+		if timedOut {
+			return fmt.Errorf("Could not confirm that the source VM was powered off within %s (source connection_timeout). The VM may still shut down later. Check its power state in vSphere before retrying: %w", s.connectionTimeout, err)
 		}
 
 		return err
 	}
 
 	return nil
-}
-
-func (s *InternalVMwareSource) getVMReference(ctx context.Context, vmName string) (*object.VirtualMachine, error) {
-	finder := find.NewFinder(s.govmomiClient.Client)
-	return finder.VirtualMachine(ctx, vmName)
 }
 
 func (s *InternalVMwareSource) getVMProperties(vm *object.VirtualMachine, vmProperties mo.VirtualMachine, networkLocationsByID map[string]string) (*api.InstanceProperties, error) {
@@ -1289,9 +1715,19 @@ func (s *InternalVMwareSource) getVMProperties(vm *object.VirtualMachine, vmProp
 					return nil, fmt.Errorf("Unable to find network for network ID %q", str)
 				}
 
+				// A guest record belongs to the card with the same MAC address. Several cards can share a network or a
+				// network name, so the network never identifies the adapter.
+				// A card MAC that does not parse must match no record: ParseMAC returns nil, and two nil MACs are equal.
+				cardMAC, _ := net.ParseMAC(eth.GetVirtualEthernetCard().MacAddress)
+
 				var ipv4, ipv6 string
 				for _, netInfo := range vmProperties.Guest.Net {
-					if netInfo.Network != filepath.Base(netLocation) || netInfo.IpConfig == nil || netInfo.IpConfig.IpAddress == nil {
+					if cardMAC == nil || netInfo.IpConfig == nil || netInfo.IpConfig.IpAddress == nil {
+						continue
+					}
+
+					guestMAC, _ := net.ParseMAC(netInfo.MacAddress)
+					if !slices.Equal(guestMAC, cardMAC) {
 						continue
 					}
 
@@ -1367,54 +1803,133 @@ func (s *InternalVMwareSource) getVMProperties(vm *object.VirtualMachine, vmProp
 	return props.ToAPI(unsupportedDisks)
 }
 
+// redactedValue replaces sensitive values in VM property dumps.
+const redactedValue = "[redacted]"
+
+// vmPropertyDumpCopy returns a copy of the VM properties for a diagnostic dump. Every extra config value is redacted
+// except the guest OS report that the property extraction reads, and every vApp property value and OVF section is
+// redacted. The input is not changed.
+func vmPropertyDumpCopy(vmProperties mo.VirtualMachine) mo.VirtualMachine {
+	// Configuration issue events can carry a reconfiguration spec with extra config and vApp values.
+	vmProperties.ConfigIssue = nil
+
+	if vmProperties.Config == nil {
+		return vmProperties
+	}
+
+	config := *vmProperties.Config
+	config.ExtraConfig = make([]types.BaseOptionValue, 0, len(vmProperties.Config.ExtraConfig))
+	for _, v := range vmProperties.Config.ExtraConfig {
+		if isNilPointer(v) || v.GetOptionValue() == nil {
+			continue
+		}
+
+		option := *v.GetOptionValue()
+		if option.Key != "guestInfo.detailed.data" {
+			option.Value = redactedValue
+		}
+
+		config.ExtraConfig = append(config.ExtraConfig, &option)
+	}
+
+	if !isNilPointer(config.VAppConfig) && config.VAppConfig.GetVmConfigInfo() != nil {
+		vAppConfig := *config.VAppConfig.GetVmConfigInfo()
+		vAppConfig.Property = slices.Clone(vAppConfig.Property)
+		for i := range vAppConfig.Property {
+			if vAppConfig.Property[i].Value != "" {
+				vAppConfig.Property[i].Value = redactedValue
+			}
+
+			if vAppConfig.Property[i].DefaultValue != "" {
+				vAppConfig.Property[i].DefaultValue = redactedValue
+			}
+		}
+
+		vAppConfig.OvfSection = slices.Clone(vAppConfig.OvfSection)
+		for i := range vAppConfig.OvfSection {
+			vAppConfig.OvfSection[i].Contents = redactedValue
+		}
+
+		config.VAppConfig = &vAppConfig
+	}
+
+	vmProperties.Config = &config
+	return vmProperties
+}
+
+// writeVMPropertyDump writes the sanitized VM properties to a file that only the owner can read.
+func writeVMPropertyDump(fileName string, vmProperties mo.VirtualMachine) error {
+	b, err := json.Marshal(vmPropertyDumpCopy(vmProperties))
+	if err != nil {
+		return err
+	}
+
+	// Write a private new file and rename it over the old one: a reader that opened an old, world-readable dump keeps
+	// reading the old content only.
+	f, err := os.CreateTemp(filepath.Dir(fileName), ".vm-property-dump-*")
+	if err != nil {
+		return err
+	}
+
+	tempName := f.Name()
+	defer func() { _ = os.Remove(tempName) }()
+
+	err = f.Chmod(0o600)
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+
+	_, err = f.Write(b)
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return err
+	}
+
+	return os.Rename(tempName, fileName)
+}
+
 func (s *InternalVMwareSource) getVMExtraConfig(vmProperties mo.VirtualMachine, props *properties.RawPropertySet[api.SourceType], defName properties.Name, info properties.PropertyInfo) error {
 	switch defName {
 	case properties.InstanceOS:
-		var distroName string
-		for _, v := range vmProperties.Config.ExtraConfig {
-			if v.GetOptionValue().Key == info.Key {
-				re := regexp.MustCompile(`distroName='([^']*)'`)
-				matches := re.FindStringSubmatch(v.GetOptionValue().Value.(string))
-				if matches != nil {
-					distroName = matches[1]
-				}
+		value, _, err := extraConfigString(vmProperties.Config.ExtraConfig, info.Key)
+		if err != nil {
+			return err
+		}
 
-				break
-			}
+		var distroName string
+		matches := regexp.MustCompile(`distroName='([^']*)'`).FindStringSubmatch(value)
+		if matches != nil {
+			distroName = matches[1]
 		}
 
 		return props.Add(defName, distroName)
 	case properties.InstanceOSDescription:
-		var prettyName string
-		for _, v := range vmProperties.Config.ExtraConfig {
-			if v.GetOptionValue().Key == info.Key {
-				re := regexp.MustCompile(`prettyName='([^']*)'`)
-				matches := re.FindStringSubmatch(v.GetOptionValue().Value.(string))
-				if matches != nil {
-					prettyName = matches[1]
-				}
+		value, _, err := extraConfigString(vmProperties.Config.ExtraConfig, info.Key)
+		if err != nil {
+			return err
+		}
 
-				break
-			}
+		var prettyName string
+		matches := regexp.MustCompile(`prettyName='([^']*)'`).FindStringSubmatch(value)
+		if matches != nil {
+			prettyName = matches[1]
 		}
 
 		return props.Add(defName, prettyName)
 	case properties.InstanceArchitecture:
-		var arch, bits string
-		for _, v := range vmProperties.Config.ExtraConfig {
-			if v.GetOptionValue().Key == info.Key {
-				re := regexp.MustCompile(`architecture='([^']*)' bitness='(\d+)'`)
-				matches := re.FindStringSubmatch(v.GetOptionValue().Value.(string))
-				if matches != nil {
-					arch = matches[1]
-					bits = matches[2]
-				}
-
-				break
-			}
+		value, _, err := extraConfigString(vmProperties.Config.ExtraConfig, info.Key)
+		if err != nil {
+			return err
 		}
 
-		arch, err := parseArchitecture(arch, bits)
+		var arch, bits string
+		matches := regexp.MustCompile(`architecture='([^']*)' bitness='(\d+)'`).FindStringSubmatch(value)
+		if matches != nil {
+			arch = matches[1]
+			bits = matches[2]
+		}
+
+		arch, err = parseArchitecture(arch, bits)
 		if err != nil {
 			return err
 		}
@@ -1423,6 +1938,42 @@ func (s *InternalVMwareSource) getVMExtraConfig(vmProperties mo.VirtualMachine, 
 	}
 
 	return nil
+}
+
+// isNilPointer reports whether v is nil or holds a nil pointer of any type, also of a type that embeds a vSphere data
+// object, so that no method is called on it.
+func isNilPointer(v any) bool {
+	if v == nil {
+		return true
+	}
+
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+// extraConfigString returns the string value of the first option with the given key, and whether the key exists.
+// Elements without an option value carry no key and are skipped. A value that is not a string is an error; the error
+// names the key and the value type, never the value itself.
+func extraConfigString(options []types.BaseOptionValue, key string) (string, bool, error) {
+	for _, v := range options {
+		if isNilPointer(v) {
+			continue
+		}
+
+		option := v.GetOptionValue()
+		if option == nil || option.Key != key {
+			continue
+		}
+
+		value, ok := option.Value.(string)
+		if !ok {
+			return "", true, fmt.Errorf("Option %q has a value of type %T, expected a string", key, option.Value)
+		}
+
+		return value, true, nil
+	}
+
+	return "", false, nil
 }
 
 func parseArchitecture(archName string, archBits string) (string, error) {
@@ -1531,22 +2082,6 @@ func (s *InternalVMwareSource) getDeviceProperties(device any, props *properties
 	}
 
 	return &subProps, nil
-}
-
-// parseNetworkID returns an API-compatible representation of the network ID from VMware.
-func parseNetworkID(ctx context.Context, n object.NetworkReference) string {
-	networkID := n.Reference().Value
-	b, err := n.EthernetCardBackingInfo(ctx)
-	if err == nil {
-		switch t := b.(type) {
-		case *types.VirtualEthernetCardDistributedVirtualPortBackingInfo:
-			networkID = t.Port.PortgroupKey
-		case *types.VirtualEthernetCardOpaqueNetworkBackingInfo:
-			networkID = t.OpaqueNetworkId
-		}
-	}
-
-	return strings.ReplaceAll(networkID, " ", "_")
 }
 
 // parseValue handles necessary transformation from the VMware property value to the more generic Migration Manager representation.

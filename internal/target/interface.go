@@ -102,6 +102,10 @@ type Target interface {
 	// Exec runs a command within an instance and wait for it to complete.
 	Exec(ctx context.Context, instanceName string, cmd []string) error
 
+	// ExecChecked runs a command within an instance, waits for it to complete and returns an error unless the
+	// command reports exit status 0.
+	ExecChecked(ctx context.Context, instanceName string, cmd []string) error
+
 	// Wrapper around Incus' GetInstanceNames method.
 	GetInstanceNames() ([]string, error)
 
@@ -114,6 +118,9 @@ type Target interface {
 	// Wrapper around Incus' GetStoragePoolVolumeNames method.
 	GetStoragePoolVolumeNames(pool string) ([]string, error)
 
+	// WorkerVolumeComplete reports whether every place that needs the worker volume holds it.
+	WorkerVolumeComplete(ctx context.Context, poolName string, volumeName string) (bool, error)
+
 	// Wrapper around Incus' CreateStoragePoolVolumeFromBackup.
 	CreateStoragePoolVolumeFromBackup(ctx context.Context, poolName string, backupFilePath string, architecture string, volumeName string) error
 
@@ -123,8 +130,22 @@ type Target interface {
 	// CheckIncusAgent repeatedly calls Exec on the instance until the context errors out, or the exec succeeds.
 	CheckIncusAgent(ctx context.Context, instanceName string) error
 
-	// CleanupVM fully deletes the VM and all of its volumes. If requireWorkerVolume is true, the worker volume must be present for the VM to be cleaned up.
-	CleanupVM(ctx context.Context, name string, requireWorkerVolume bool) error
+	// CleanupCreationVolumes deletes the owned volumes that SetupVM creates for the extra disks of the instance, also
+	// when they are not attached. location is the cluster member of the instance, or empty.
+	CleanupCreationVolumes(ctx context.Context, instDef migration.Instance, placement api.Placement, owner Owner, location string) error
+
+	// CleanupVM deletes an owned VM and its volumes. If requireWorkerVolume is true, the worker volume must be present.
+	CleanupVM(ctx context.Context, name string, owner Owner, requireWorkerVolume bool) error
+
+	// FindOwnedVolumes lists the custom volumes of every storage pool of the target in the current project, on every
+	// cluster member, and returns those whose owner key equals the owner's ID, sorted by pool, location and name. When a
+	// pool or a member cannot be read it returns an error that wraps ErrInspectionIncomplete, and no list.
+	FindOwnedVolumes(ctx context.Context, owner Owner) ([]OwnedVolume, error)
+
+	// DeleteOwnedVolume reads the volume again on its pool and member, checks that its owner key equals the owner's ID,
+	// and deletes it. A volume that is gone counts as deleted. A volume with another or no owner key is refused with
+	// ErrOwnershipRefused and is not deleted.
+	DeleteOwnedVolume(ctx context.Context, owner Owner, vol OwnedVolume) error
 
 	// GetDetails fetches top-level details about the entities that exist on the target.
 	GetDetails(ctx context.Context) (*IncusDetails, error)

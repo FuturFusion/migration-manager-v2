@@ -139,18 +139,24 @@ func (n Network) CompileIncludeExpression(expression string, locationAlias bool)
 }
 
 // FilterUsedNetworks returns the subset of supplied networks that are in use by the supplied instances.
+// A network ID is unique only within its source, so a network is matched by its source and its ID.
 func FilterUsedNetworks(nets Networks, instances Instances) Networks {
-	instanceNICsToSources := map[string]string{}
+	type networkKey struct {
+		source string
+		id     string
+	}
+
+	used := map[networkKey]struct{}{}
 	for _, inst := range instances {
 		for _, nic := range inst.Properties.NICs {
-			instanceNICsToSources[nic.SourceSpecificID] = inst.Source
+			used[networkKey{inst.Source, nic.SourceSpecificID}] = struct{}{}
 		}
 	}
 
 	usedNetworks := Networks{}
 	for _, n := range nets {
-		src, ok := instanceNICsToSources[n.SourceSpecificID]
-		if ok && n.Source == src {
+		_, ok := used[networkKey{n.Source, n.SourceSpecificID}]
+		if ok {
 			usedNetworks = append(usedNetworks, n)
 		}
 	}

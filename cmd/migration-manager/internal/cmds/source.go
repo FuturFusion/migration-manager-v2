@@ -60,12 +60,109 @@ func (c *CmdSource) Command() *cobra.Command {
 	return cmd
 }
 
+type vmwareDiskFlags struct {
+	transports                      string
+	sessions, requests, size, count int
+	readAheadKB, readAheadDepth     int
+	hostSessionLimit                int
+	hostNFCMemoryLimitMiB           int
+}
+
+func (f *vmwareDiskFlags) bind(cmd *cobra.Command) {
+	flags := cmd.Flags()
+	flags.String("disk-library", "", "Disk library for VMware sources: openvddk (built in, default) or vmware (needs the VMware SDK artifact)")
+	flags.StringVar(&f.transports, "transports", "", "VMware transports in order (nbdssl by default, nbdssl,nbd or nbd). NBD sends disk data in clear text.")
+	flags.IntVar(&f.sessions, "nfc-sessions", 0, fmt.Sprintf("NFC sessions per disk (VMware sources, OpenVDDK only, 1-16, 0 uses %d, lowered to fit the host limits)", api.DefaultOpenVDDKNFCSessions))
+	flags.IntVar(&f.requests, "nfc-requests-in-flight", 0, "NFC requests in flight per session (VMware sources, OpenVDDK only, 1-64, 0 leaves unset)")
+	flags.IntVar(&f.size, "nfc-buffer-size-64kb", 0, "NFC buffer size in 64 KiB units (VMware sources, 1-32, 0 leaves unset)")
+	flags.IntVar(&f.count, "nfc-buffer-count", 0, "NFC buffers per session (VMware sources, 1-16, 0 leaves unset)")
+	flags.IntVar(&f.readAheadKB, "nfc-read-ahead-kb", 0, "NFC read-ahead block size in KiB (VMware sources, OpenVDDK only, 1-65536, -1 turns read-ahead off, 0 leaves unset)")
+	flags.IntVar(&f.readAheadDepth, "nfc-read-ahead-depth", 0, "NFC read-ahead depth in blocks (VMware sources, OpenVDDK only, 1-64, 0 leaves unset)")
+	flags.IntVar(&f.hostSessionLimit, "host-session-limit", 0, fmt.Sprintf("Maximum NFC data sessions per ESXi host (VMware sources only). Use -1 for no session limit or 0 to reset to the default (%d). If omitted, add uses the default and update keeps the current value.", api.DefaultHostSessionLimit))
+	flags.IntVar(&f.hostNFCMemoryLimitMiB, "host-nfc-memory-limit-mib", 0, fmt.Sprintf("NFC memory in MiB that disk copies can use on one ESXi host (VMware sources only, 1-%d). Use 48 for ESXi 7.x and hosts upgraded to ESXi 8, 96 only for a fresh ESXi 8.0 or later install. Use -1 for no budget or 0 to reset to the default (%d). If omitted, add uses the default and update keeps the current value.", api.MaxHostNFCMemoryLimitMiB, api.DefaultHostNFCMemoryLimitMiB))
+}
+
+func (f *vmwareDiskFlags) apply(cmd *cobra.Command, kind api.SourceType, p *api.VMwareProperties) error {
+	flags := cmd.Flags()
+	if kind != api.SOURCETYPE_VMWARE {
+		for _, name := range []string{"disk-library", "transports", "nfc-sessions", "nfc-requests-in-flight", "nfc-buffer-size-64kb", "nfc-buffer-count", "nfc-read-ahead-kb", "nfc-read-ahead-depth", "host-session-limit", "host-nfc-memory-limit-mib"} {
+			if flags.Changed(name) {
+				return fmt.Errorf("--%s is only valid for VMware sources", name)
+			}
+		}
+
+		return nil
+	}
+
+	merged := *p
+	library := p.DiskLibrary
+	if flags.Changed("disk-library") {
+		library = api.DiskLibrary(cmd.Flag("disk-library").Value.String())
+		merged.DiskLibrary = library
+	} else if library == "" {
+		library = api.DISKLIBRARY_OPENVDDK
+	}
+
+	if flags.Changed("transports") {
+		merged.Transports = strings.Split(f.transports, ",")
+	}
+
+	if flags.Changed("nfc-sessions") {
+		merged.NFCSessions = f.sessions
+	}
+
+	if flags.Changed("nfc-requests-in-flight") {
+		merged.NFCRequestsInFlight = f.requests
+	}
+
+	if flags.Changed("nfc-buffer-size-64kb") {
+		merged.NFCBufferSizeIn64KB = f.size
+	}
+
+	if flags.Changed("nfc-buffer-count") {
+		merged.NFCBufferCount = f.count
+	}
+
+	if flags.Changed("nfc-read-ahead-kb") {
+		merged.NFCReadAheadKB = f.readAheadKB
+	}
+
+	if flags.Changed("nfc-read-ahead-depth") {
+		merged.NFCReadAheadDepth = f.readAheadDepth
+	}
+
+	if flags.Changed("host-session-limit") {
+		if f.hostSessionLimit < -1 {
+			return fmt.Errorf("--host-session-limit must be -1 (no limit), 0 (default of %d) or a positive integer", api.DefaultHostSessionLimit)
+		}
+
+		merged.HostSessionLimit = f.hostSessionLimit
+	}
+
+	if flags.Changed("host-nfc-memory-limit-mib") {
+		if f.hostNFCMemoryLimitMiB < -1 || f.hostNFCMemoryLimitMiB > api.MaxHostNFCMemoryLimitMiB {
+			return fmt.Errorf("--host-nfc-memory-limit-mib must be -1 (no budget), 0 (default of %d) or between 1 and %d", api.DefaultHostNFCMemoryLimitMiB, api.MaxHostNFCMemoryLimitMiB)
+		}
+
+		merged.HostNFCMemoryLimitMiB = f.hostNFCMemoryLimitMiB
+	}
+
+	_, err := merged.DiskPolicy(library)
+	if err != nil {
+		return err
+	}
+
+	*p = merged
+	return nil
+}
+
 // Add the source.
 type cmdSourceAdd struct {
 	global *CmdGlobal
 
 	flagTrustedServerCertificateFingerprint string
 	flagTrustedCAFile                       string
+	diskFlags                               vmwareDiskFlags
 }
 
 func (c *cmdSourceAdd) Command() *cobra.Command {
@@ -85,6 +182,7 @@ func (c *cmdSourceAdd) Command() *cobra.Command {
 	cmd.RunE = c.Run
 	cmd.Flags().StringVar(&c.flagTrustedServerCertificateFingerprint, "trusted-cert-fingerprint", "", "Trusted SHA256 fingerprint of the source's TLS certificate")
 	cmd.Flags().StringVar(&c.flagTrustedCAFile, "trusted-ca-file", "", "Path to a PEM encoded CA certificate bundle used to verify the source's TLS certificate")
+	c.diskFlags.bind(cmd)
 
 	return cmd
 }
@@ -112,6 +210,12 @@ func (c *cmdSourceAdd) Run(cmd *cobra.Command, args []string) error {
 	} else {
 		sourceName = args[0]
 		sourceEndpoint = args[1]
+	}
+
+	var vmwareProperties api.VMwareProperties
+	err = c.diskFlags.apply(cmd, api.SourceType(sourceType), &vmwareProperties)
+	if err != nil {
+		return err
 	}
 
 	caCertificates, err := readCACertificates(c.flagTrustedCAFile)
@@ -195,12 +299,16 @@ func (c *cmdSourceAdd) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			properties = api.VMwareProperties{
-				Endpoint: sourceEndpoint, TrustedServerCertificateFingerprint: c.flagTrustedServerCertificateFingerprint,
-				TrustedServerCACertificates: caCertificates, Username: sourceUsername, Password: sourcePassword,
-				ImportLimit: int(importLimit), ConnectionTimeout: connTimeout, SyncTimeout: importTimeout,
-				Datacenters: strings.Split(dcPathStr, ","),
-			}
+			vmwareProperties.Endpoint = sourceEndpoint
+			vmwareProperties.TrustedServerCertificateFingerprint = c.flagTrustedServerCertificateFingerprint
+			vmwareProperties.TrustedServerCACertificates = caCertificates
+			vmwareProperties.Username = sourceUsername
+			vmwareProperties.Password = sourcePassword
+			vmwareProperties.ImportLimit = int(importLimit)
+			vmwareProperties.ConnectionTimeout = connTimeout
+			vmwareProperties.SyncTimeout = importTimeout
+			vmwareProperties.Datacenters = strings.Split(dcPathStr, ",")
+			properties = vmwareProperties
 		}
 
 		s.Properties, err = json.Marshal(properties)
@@ -353,6 +461,7 @@ type cmdSourceUpdate struct {
 	global *CmdGlobal
 
 	flagTrustedCAFile string
+	diskFlags         vmwareDiskFlags
 }
 
 func (c *cmdSourceUpdate) Command() *cobra.Command {
@@ -365,6 +474,7 @@ func (c *cmdSourceUpdate) Command() *cobra.Command {
 
 	cmd.RunE = c.Run
 	cmd.Flags().StringVar(&c.flagTrustedCAFile, "trusted-ca-file", "", "Path to a PEM encoded CA certificate bundle used to verify the source's TLS certificate")
+	c.diskFlags.bind(cmd)
 
 	return cmd
 }
@@ -387,6 +497,19 @@ func (c *cmdSourceUpdate) Run(cmd *cobra.Command, args []string) error {
 	src := api.Source{}
 
 	err = responseToStruct(resp, &src)
+	if err != nil {
+		return err
+	}
+
+	var vmwareProperties api.VMwareProperties
+	if src.SourceType == api.SOURCETYPE_VMWARE || src.SourceType == api.SOURCETYPE_NSX_T {
+		err = json.Unmarshal(src.Properties, &vmwareProperties)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = c.diskFlags.apply(cmd, src.SourceType, &vmwareProperties)
 	if err != nil {
 		return err
 	}
@@ -429,12 +552,6 @@ func (c *cmdSourceUpdate) Run(cmd *cobra.Command, args []string) error {
 	case api.SOURCETYPE_NSX_T:
 		fallthrough
 	case api.SOURCETYPE_VMWARE:
-		vmwareProperties := api.VMwareProperties{}
-		err := json.Unmarshal(src.Properties, &vmwareProperties)
-		if err != nil {
-			return err
-		}
-
 		origSourceName = src.Name
 
 		src.Name, err = c.global.Asker.AskString("Source name [default="+src.Name+"]: ", src.Name, nil)
@@ -485,7 +602,7 @@ func (c *cmdSourceUpdate) Run(cmd *cobra.Command, args []string) error {
 
 		vmwareProperties.ConnectionTimeout = connTimeout
 
-		importTimeoutStr := vmwareProperties.ConnectionTimeout.String()
+		importTimeoutStr := vmwareProperties.SyncTimeout.String()
 		importTimeoutStr, err = c.global.Asker.AskString(fmt.Sprintf("VM import timeout for the source [default=%s]: ", importTimeoutStr), importTimeoutStr, nil)
 		if err != nil {
 			return err

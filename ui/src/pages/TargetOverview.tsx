@@ -67,6 +67,13 @@ const TargetOverview = () => {
         </div>
       </div>
       <div className="row">
+        <div className="col-2 detail-table-header">Worker lookahead</div>
+        <div className="col-10 detail-table-cell">
+          {" "}
+          {target?.properties.worker_lookahead || 0}
+        </div>
+      </div>
+      <div className="row">
         <div className="col-2 detail-table-header">Connection timeout</div>
         <div className="col-10 detail-table-cell">
           {" "}

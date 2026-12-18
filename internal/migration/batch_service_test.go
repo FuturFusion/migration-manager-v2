@@ -510,7 +510,7 @@ func TestBatchService_UpdateByID(t *testing.T) {
 			assertErr: require.NoError,
 		},
 		{
-			name: "success - add non-matching constraint on running batch with committed queue entries",
+			name: "success - remove non-matching constraint on running batch with committed queue entries",
 			batch: migration.Batch{
 				ID:                1,
 				Name:              "one",
@@ -1270,6 +1270,7 @@ func TestBatchService_StartBatchByName(t *testing.T) {
 		batchName            string
 		initBatchState       api.BatchStatusType
 		queueEntriesByBatch  map[string][]string
+		entryStatus          map[string]api.MigrationStatusType // the status of a queue entry by instance; an entry without one waits
 		numMatchingInstances map[bool][]string
 
 		addedQueueEntries []string
@@ -1379,9 +1380,80 @@ func TestBatchService_StartBatchByName(t *testing.T) {
 			batchName:            "one",
 			initBatchState:       api.BATCHSTATUS_ERROR,
 			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2), asUUID(4)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_CANCELED},
 			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}, false: {asUUID(4), asUUID(5)}},
 
 			assertErr: require.Error,
+		},
+		{
+			name:                 "error - no instances available to queue, the unfinished entries belong to another batch",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_STOPPED,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1)}, "two": {asUUID(2), asUUID(3)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_ERROR},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.Error,
+		},
+		{
+			name:                 "success - a stopped batch runs again for its idle entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_STOPPED,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_IDLE},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                 "success - a stopped batch runs again for its waiting entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_STOPPED,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_WAITING},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                 "success - a stopped batch runs again for its converted entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_STOPPED,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_WORKER_DONE},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                 "success - a failed batch runs again for its idle entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_ERROR,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_IDLE},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                 "success - a failed batch runs again for its waiting entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_ERROR,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_WAITING},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
+		},
+		{
+			name:                 "success - a failed batch runs again for its converted entry",
+			batchName:            "one",
+			initBatchState:       api.BATCHSTATUS_ERROR,
+			queueEntriesByBatch:  map[string][]string{"one": {asUUID(1), asUUID(3)}, "two": {asUUID(2)}},
+			entryStatus:          map[string]api.MigrationStatusType{asUUID(1): api.MIGRATIONSTATUS_FINISHED, asUUID(3): api.MIGRATIONSTATUS_WORKER_DONE},
+			numMatchingInstances: map[bool][]string{true: {asUUID(1), asUUID(2), asUUID(3)}},
+
+			assertErr: require.NoError,
 		},
 		{
 			name:                 "error - repo.Update",
@@ -1497,7 +1569,12 @@ func TestBatchService_StartBatchByName(t *testing.T) {
 					entries := migration.QueueEntries{}
 					for batch, ids := range tc.queueEntriesByBatch {
 						for _, id := range ids {
-							entries = append(entries, migration.QueueEntry{BatchName: batch, InstanceUUID: uuid.MustParse(id)})
+							status, ok := tc.entryStatus[id]
+							if !ok {
+								status = api.MIGRATIONSTATUS_WAITING
+							}
+
+							entries = append(entries, migration.QueueEntry{BatchName: batch, InstanceUUID: uuid.MustParse(id), MigrationStatus: status})
 						}
 					}
 
@@ -2121,6 +2198,115 @@ def placement(instance, batch):
 					require.Equal(t, tc.placement, *placement)
 				}
 			}
+		})
+	}
+}
+
+func TestBatchService_UpdateRunningBatchConstraints(t *testing.T) {
+	batch := func(constraints ...api.BatchConstraint) migration.Batch {
+		return migration.Batch{
+			ID:                1,
+			Name:              "one",
+			Defaults:          defaultPlacement,
+			Status:            api.BATCHSTATUS_RUNNING,
+			IncludeExpression: "true",
+			Constraints:       constraints,
+			Config: api.BatchConfig{
+				BackgroundSyncInterval:   api.AsDuration(10 * time.Minute),
+				FinalBackgroundSyncLimit: api.AsDuration(10 * time.Minute),
+			},
+		}
+	}
+
+	a := api.BatchConstraint{Name: "constraint1", IncludeExpression: "true"}
+	b := api.BatchConstraint{Name: "constraint2", IncludeExpression: "1 == 1"}
+	narrowed := a
+	narrowed.IncludeExpression = "false"
+	nonmatching := b
+	nonmatching.IncludeExpression = "false"
+	limited := a
+	limited.MaxConcurrentInstances = 2
+	replacement := a
+	replacement.IncludeExpression = b.IncludeExpression
+
+	empty := batch()
+	empty.Constraints = []api.BatchConstraint{}
+	changed := batch(a)
+	changed.Config.BackgroundSyncInterval = api.AsDuration(20 * time.Minute)
+
+	committed := migration.QueueEntries{{InstanceUUID: uuidA, BatchName: "one", MigrationStatus: api.MIGRATIONSTATUS_FINAL_IMPORT}}
+	waiting := migration.QueueEntries{{InstanceUUID: uuidA, BatchName: "one", MigrationStatus: api.MIGRATIONSTATUS_WAITING}}
+
+	tests := []struct {
+		name     string
+		before   migration.Batch
+		after    migration.Batch
+		entries  migration.QueueEntries
+		noLookup bool
+		blocked  string // First rejected expression, or empty on success.
+	}{
+		{name: "remove sole constraint", before: batch(a), after: batch(), entries: committed, blocked: "true"},
+		{name: "remove one matching constraint", before: batch(a, b), after: batch(b), entries: committed, blocked: "true"},
+		{name: "narrow matching constraint", before: batch(a), after: batch(narrowed), entries: committed, blocked: "true"},
+		{name: "add matching constraint", before: batch(), after: batch(a), entries: committed, blocked: "true"},
+		{name: "change concurrency limit", before: batch(a), after: batch(limited), entries: committed, blocked: "true"},
+		{name: "report addition before removal", before: batch(a), after: batch(replacement), entries: committed, blocked: "1 == 1"},
+		{name: "report additions in new order", before: batch(), after: batch(b, a), entries: committed, blocked: "1 == 1"},
+		{name: "report removals in old order", before: batch(b, a), after: batch(), entries: committed, blocked: "1 == 1"},
+
+		{name: "unchanged constraints", before: batch(a, b), after: batch(a, b), entries: committed, noLookup: true},
+		{name: "reorder constraints", before: batch(a, b), after: batch(b, a), entries: committed, noLookup: true},
+		{name: "change sync interval", before: batch(a), after: changed, entries: committed, noLookup: true},
+		{name: "default constraints", before: batch(), after: batch(), entries: committed, noLookup: true},
+		{name: "nil to empty", before: batch(), after: empty, entries: committed, noLookup: true},
+		{name: "empty to nil", before: empty, after: batch(), entries: committed, noLookup: true},
+
+		{name: "add nonmatching constraint", before: batch(a), after: batch(a, nonmatching), entries: committed},
+		{name: "remove while waiting", before: batch(a), after: batch(), entries: waiting},
+		{name: "narrow while waiting", before: batch(a), after: batch(narrowed), entries: waiting},
+		{name: "remove without queue entry", before: batch(a), after: batch(), entries: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var updated bool
+			repo := &mock.BatchRepoMock{
+				GetByNameFunc: func(context.Context, string) (*migration.Batch, error) {
+					return &tc.before, nil
+				},
+				UpdateFunc: func(context.Context, string, migration.Batch) error {
+					updated = true
+
+					return nil
+				},
+			}
+
+			instanceSvc := &InstanceServiceMock{
+				GetAllByBatchFunc: func(context.Context, string) (migration.Instances, error) {
+					require.False(t, tc.noLookup, "unexpected instance lookup")
+
+					return migration.Instances{{UUID: uuidA}}, nil
+				},
+			}
+
+			queueSvc := &QueueServiceMock{
+				GetAllByBatchFunc: func(context.Context, string) (migration.QueueEntries, error) {
+					return tc.entries, nil
+				},
+			}
+
+			batchSvc := migration.NewBatchService(repo, instanceSvc)
+			err := batchSvc.Update(context.Background(), queueSvc, tc.before.Name, &tc.after)
+			if tc.blocked == "" {
+				require.NoError(t, err)
+				require.True(t, updated)
+
+				return
+			}
+
+			require.ErrorIs(t, err, migration.ErrOperationNotPermitted)
+			require.ErrorContains(t, err, fmt.Sprintf("Matching constraint %q cannot be modified", tc.blocked))
+			require.False(t, updated)
 		})
 	}
 }

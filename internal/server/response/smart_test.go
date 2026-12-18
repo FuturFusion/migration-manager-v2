@@ -1,6 +1,7 @@
 package response_test
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -24,6 +25,27 @@ func TestSmartError(t *testing.T) {
 
 			wantCode:    http.StatusBadRequest,
 			wantMessage: "foobar",
+		},
+		{
+			name: "busy entry",
+			err:  fmt.Errorf("Instance busy: %w", migration.ErrEntryBusy),
+
+			wantCode:    http.StatusServiceUnavailable,
+			wantMessage: "Instance busy: Entry busy",
+		},
+		{
+			name: "busy entry that also wraps a 400 error stays retryable",
+			err:  fmt.Errorf("Instance busy: %w (%w)", migration.ErrOperationNotPermitted, migration.ErrEntryBusy),
+
+			wantCode:    http.StatusServiceUnavailable,
+			wantMessage: "Instance busy: Operation not permitted (Entry busy)",
+		},
+		{
+			name: "operation not permitted",
+			err:  fmt.Errorf("Refused: %w", migration.ErrOperationNotPermitted),
+
+			wantCode:    http.StatusBadRequest,
+			wantMessage: "Refused: Operation not permitted",
 		},
 	}
 

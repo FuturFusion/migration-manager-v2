@@ -3,6 +3,7 @@ package migration
 import (
 	"context"
 	"crypto/x509"
+	"log/slog"
 
 	"github.com/FuturFusion/migration-manager/shared/api"
 )
@@ -14,13 +15,19 @@ type SourceService interface {
 	GetAll(ctx context.Context, sourceTypes ...api.SourceType) (Sources, error)
 	GetAllNames(ctx context.Context, sourceTypes ...api.SourceType) ([]string, error)
 	GetByName(ctx context.Context, name string) (*Source, error)
+	MarkLoginRefused(ctx context.Context, name string, original []byte) (bool, error)
+	CheckModifiable(ctx context.Context, name string, instanceService InstanceService) error
+	PrepareUpdate(ctx context.Context, source *Source) error
 	Update(ctx context.Context, name string, source *Source, instanceService InstanceService) error
+	UpdateCredentials(ctx context.Context, name string, candidate *Source, instanceService InstanceService) error
 	DeleteByName(ctx context.Context, name string, instanceService InstanceService) error
+}
 
-	InitImportCache(initial map[string]int) error
-	GetCachedImports(sourceName string) int
-	RecordActiveImport(sourceName string)
-	RemoveActiveImport(sourceName string)
+// RefusedLoginProperties keeps credentials out of repository argument logs.
+type RefusedLoginProperties []byte
+
+func (RefusedLoginProperties) LogValue() slog.Value {
+	return slog.StringValue("[redacted]")
 }
 
 //go:generate go run github.com/matryer/moq -fmt goimports -pkg mock -out repo/mock/source_repo_mock_gen.go -rm . SourceRepo
@@ -32,6 +39,7 @@ type SourceRepo interface {
 	GetAll(ctx context.Context, sourceTypes ...api.SourceType) (Sources, error)
 	GetAllNames(ctx context.Context, sourceTypes ...api.SourceType) ([]string, error)
 	GetByName(ctx context.Context, name string) (*Source, error)
+	MarkLoginRefused(ctx context.Context, name string, original RefusedLoginProperties) (bool, error)
 	Update(ctx context.Context, name string, source Source) error
 	Rename(ctx context.Context, oldName string, newName string) error
 	DeleteByName(ctx context.Context, name string) error

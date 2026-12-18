@@ -40,7 +40,7 @@ type InstanceOverride struct {
 	// Example: true
 	DisableMigration bool `json:"disable_migration" yaml:"disable_migration"`
 
-	// If true, restrictions that put the VM in a blocked state, preventing migration, will be ignored.
+	// If true, restrictions that put the VM in a blocked state, preventing migration, will be ignored. VMs without background import will be powered off while all disks are copied in full. Downtime may last several hours.
 	// Example: true
 	IgnoreRestrictions bool `json:"ignore_restrictions" yaml:"ignore_restrictions"`
 

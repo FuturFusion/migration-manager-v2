@@ -123,6 +123,7 @@ Now we can create a batch of instances to be migrated, and set up the migration 
             allow_unknown_os: false
             allow_no_ipv4: false
             allow_no_background_import: false
+            allow_existing_snapshots: false
         background_sync_interval: 1h
         final_background_sync_limit: 10m
 
@@ -140,7 +141,7 @@ The matching instances in a batch can then be inspected:
 `````
 
 Here we have set up an `include_expression` filter that matches the instances with tag `mytag` in category `category_1` or the instances in the resource pool named `Windows` in the folder `Incus migrations`.
-Most fields are left with their defaults, and we have added a single migration window that lasts 10 minutes. While waiting for the migration window to begin, background sync will top-up every 1 hour, and perform one final top-up 10 minutes before the migration window starts.
+Most fields are left with their defaults, and we have added a single migration window that lasts 10 minutes. A top-up requires at least an hour since the last successful background copy finished and at least 10 minutes until the window starts.
 
 Once the batch is explicitly started, the target instances will be created on the target, and begin pulling data from the still-running source VMs. The source VMs will not be stopped until the migration window starts, and if the migration does not complete before the window ends, then the migration will fail for that VM and it will be turned back on.
 

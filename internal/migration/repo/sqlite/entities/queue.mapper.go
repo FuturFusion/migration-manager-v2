@@ -14,7 +14,7 @@ import (
 )
 
 var queueEntryObjects = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -23,7 +23,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByInstanceUUID = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -33,7 +33,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByBatchName = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -43,7 +43,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByMigrationStatus = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -53,7 +53,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByImportStage = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -63,7 +63,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByBatchNameAndMigrationStatus = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -73,7 +73,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByBatchNameAndImportStage = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -83,7 +83,7 @@ SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, qu
 `)
 
 var queueEntryObjectsByBatchNameAndMigrationStatusAndImportStage = RegisterStmt(`
-SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement
+SELECT queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable
   FROM queue
   JOIN instances ON queue.instance_id = instances.id
   JOIN batches ON queue.batch_id = batches.id
@@ -99,13 +99,13 @@ SELECT queue.id FROM queue
 `)
 
 var queueEntryCreate = RegisterStmt(`
-INSERT INTO queue (instance_id, batch_id, secret_token, import_stage, migration_status, migration_status_message, last_worker_status, last_background_sync, migration_window_id, placement)
-  VALUES ((SELECT instances.id FROM instances WHERE instances.uuid = ?), (SELECT batches.id FROM batches WHERE batches.name = ?), ?, ?, ?, ?, ?, ?, (SELECT migration_windows.id FROM migration_windows JOIN batches ON migration_windows.batch_id = batches.id WHERE migration_windows.name = ? AND batches.id = batch_id), ?)
+INSERT INTO queue (instance_id, batch_id, secret_token, import_stage, migration_status, migration_status_message, last_worker_status, last_background_sync, migration_window_id, placement, disk_library, source_host, source_host_read_at, charged_host, charged_sessions, background_passes, last_pass_changed_bytes, final_guard_diverted, worker_recovery_since, obligations, final_power_check_pending, final_restore_suppressed, failed_execution_id, failed_command, heartbeat_capable)
+  VALUES ((SELECT instances.id FROM instances WHERE instances.uuid = ?), (SELECT batches.id FROM batches WHERE batches.name = ?), ?, ?, ?, ?, ?, ?, (SELECT migration_windows.id FROM migration_windows JOIN batches ON migration_windows.batch_id = batches.id WHERE migration_windows.name = ? AND batches.id = batch_id), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
 
 var queueEntryUpdate = RegisterStmt(`
 UPDATE queue
-  SET instance_id = (SELECT instances.id FROM instances WHERE instances.uuid = ?), batch_id = (SELECT batches.id FROM batches WHERE batches.name = ?), secret_token = ?, import_stage = ?, migration_status = ?, migration_status_message = ?, last_worker_status = ?, last_background_sync = ?, migration_window_id = (SELECT migration_windows.id FROM migration_windows JOIN batches ON migration_windows.batch_id = batches.id WHERE migration_windows.name = ? AND batches.id = batch_id), placement = ?
+  SET instance_id = (SELECT instances.id FROM instances WHERE instances.uuid = ?), batch_id = (SELECT batches.id FROM batches WHERE batches.name = ?), secret_token = ?, import_stage = ?, migration_status = ?, migration_status_message = ?, last_worker_status = ?, last_background_sync = ?, migration_window_id = (SELECT migration_windows.id FROM migration_windows JOIN batches ON migration_windows.batch_id = batches.id WHERE migration_windows.name = ? AND batches.id = batch_id), placement = ?, disk_library = ?, source_host = ?, source_host_read_at = ?, charged_host = ?, charged_sessions = ?, background_passes = ?, last_pass_changed_bytes = ?, final_guard_diverted = ?, worker_recovery_since = ?, obligations = ?, final_power_check_pending = ?, final_restore_suppressed = ?, failed_execution_id = ?, failed_command = ?, heartbeat_capable = ?
  WHERE id = ?
 `)
 
@@ -171,7 +171,7 @@ func GetQueueEntry(ctx context.Context, db dbtx, instanceUUID uuid.UUID) (_ *mig
 // queueEntryColumns returns a string of column names to be used with a SELECT statement for the entity.
 // Use this function when building statements to retrieve database entries matching the QueueEntry entity.
 func queueEntryColumns() string {
-	return "queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement"
+	return "queue.id, instances.uuid AS instance_uuid, batches.name AS batch_name, queue.secret_token, queue.import_stage, queue.migration_status, queue.migration_status_message, queue.last_worker_status, queue.last_background_sync, migration_windows.name AS migration_window_name, queue.placement, queue.disk_library, queue.source_host, queue.source_host_read_at, queue.charged_host, queue.charged_sessions, queue.background_passes, queue.last_pass_changed_bytes, queue.final_guard_diverted, queue.worker_recovery_since, queue.obligations, queue.final_power_check_pending, queue.final_restore_suppressed, queue.failed_execution_id, queue.failed_command, queue.heartbeat_capable"
 }
 
 // getQueueEntries can be used to run handwritten sql.Stmts to return a slice of objects.
@@ -181,7 +181,7 @@ func getQueueEntries(ctx context.Context, stmt *sql.Stmt, args ...any) ([]migrat
 	dest := func(scan func(dest ...any) error) error {
 		q := migration.QueueEntry{}
 		var placementStr string
-		err := scan(&q.ID, &q.InstanceUUID, &q.BatchName, &q.SecretToken, &q.ImportStage, &q.MigrationStatus, &q.MigrationStatusMessage, &q.LastWorkerStatus, &q.LastBackgroundSync, &q.MigrationWindowName, &placementStr)
+		err := scan(&q.ID, &q.InstanceUUID, &q.BatchName, &q.SecretToken, &q.ImportStage, &q.MigrationStatus, &q.MigrationStatusMessage, &q.LastWorkerStatus, &q.LastBackgroundSync, &q.MigrationWindowName, &placementStr, &q.DiskLibrary, &q.SourceHost, &q.SourceHostReadAt, &q.ChargedHost, &q.ChargedSessions, &q.BackgroundPasses, &q.LastPassChangedBytes, &q.FinalGuardDiverted, &q.WorkerRecoverySince, &q.Obligations, &q.FinalPowerCheckPending, &q.FinalRestoreSuppressed, &q.FailedExecutionID, &q.FailedCommand, &q.HeartbeatCapable)
 		if err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func getQueueEntriesRaw(ctx context.Context, db dbtx, sql string, args ...any) (
 	dest := func(scan func(dest ...any) error) error {
 		q := migration.QueueEntry{}
 		var placementStr string
-		err := scan(&q.ID, &q.InstanceUUID, &q.BatchName, &q.SecretToken, &q.ImportStage, &q.MigrationStatus, &q.MigrationStatusMessage, &q.LastWorkerStatus, &q.LastBackgroundSync, &q.MigrationWindowName, &placementStr)
+		err := scan(&q.ID, &q.InstanceUUID, &q.BatchName, &q.SecretToken, &q.ImportStage, &q.MigrationStatus, &q.MigrationStatusMessage, &q.LastWorkerStatus, &q.LastBackgroundSync, &q.MigrationWindowName, &placementStr, &q.DiskLibrary, &q.SourceHost, &q.SourceHostReadAt, &q.ChargedHost, &q.ChargedSessions, &q.BackgroundPasses, &q.LastPassChangedBytes, &q.FinalGuardDiverted, &q.WorkerRecoverySince, &q.Obligations, &q.FinalPowerCheckPending, &q.FinalRestoreSuppressed, &q.FailedExecutionID, &q.FailedCommand, &q.HeartbeatCapable)
 		if err != nil {
 			return err
 		}
@@ -456,7 +456,7 @@ func CreateQueueEntry(ctx context.Context, db dbtx, object migration.QueueEntry)
 		_err = mapErr(_err, "Queue_entry")
 	}()
 
-	args := make([]any, 10)
+	args := make([]any, 25)
 
 	// Populate the statement arguments.
 	args[0] = object.InstanceUUID
@@ -474,6 +474,21 @@ func CreateQueueEntry(ctx context.Context, db dbtx, object migration.QueueEntry)
 	}
 
 	args[9] = marshaledPlacement
+	args[10] = object.DiskLibrary
+	args[11] = object.SourceHost
+	args[12] = object.SourceHostReadAt
+	args[13] = object.ChargedHost
+	args[14] = object.ChargedSessions
+	args[15] = object.BackgroundPasses
+	args[16] = object.LastPassChangedBytes
+	args[17] = object.FinalGuardDiverted
+	args[18] = object.WorkerRecoverySince
+	args[19] = object.Obligations
+	args[20] = object.FinalPowerCheckPending
+	args[21] = object.FinalRestoreSuppressed
+	args[22] = object.FailedExecutionID
+	args[23] = object.FailedCommand
+	args[24] = object.HeartbeatCapable
 
 	// Prepared statement to use.
 	stmt, err := Stmt(db, queueEntryCreate)
@@ -521,7 +536,7 @@ func UpdateQueueEntry(ctx context.Context, db tx, instanceUUID uuid.UUID, object
 		return err
 	}
 
-	result, err := stmt.Exec(object.InstanceUUID, object.BatchName, object.SecretToken, object.ImportStage, object.MigrationStatus, object.MigrationStatusMessage, object.LastWorkerStatus, object.LastBackgroundSync, object.MigrationWindowName, marshaledPlacement, id)
+	result, err := stmt.Exec(object.InstanceUUID, object.BatchName, object.SecretToken, object.ImportStage, object.MigrationStatus, object.MigrationStatusMessage, object.LastWorkerStatus, object.LastBackgroundSync, object.MigrationWindowName, marshaledPlacement, object.DiskLibrary, object.SourceHost, object.SourceHostReadAt, object.ChargedHost, object.ChargedSessions, object.BackgroundPasses, object.LastPassChangedBytes, object.FinalGuardDiverted, object.WorkerRecoverySince, object.Obligations, object.FinalPowerCheckPending, object.FinalRestoreSuppressed, object.FailedExecutionID, object.FailedCommand, object.HeartbeatCapable, id)
 	if err != nil {
 		return fmt.Errorf("Update \"queue\" entry failed: %w", err)
 	}

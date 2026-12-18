@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -25,6 +26,9 @@ import (
 	"strings"
 	"time"
 
+	incusAPI "github.com/lxc/incus/v7/shared/api"
+
+	"github.com/FuturFusion/migration-manager/internal/logsanitize"
 	"github.com/FuturFusion/migration-manager/internal/server/request"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
 )
@@ -147,7 +151,7 @@ func restServer(d *Daemon) *http.Server {
 		w.Header().Set("Content-Type", "application/json")
 
 		if r.URL.Path != "/" {
-			slog.Info("Sending top level 404", slog.Any("url", r.URL), slog.String("method", r.Method), slog.String("remote", r.RemoteAddr))
+			slog.Info("Sending top level 404", slog.String("url", logsanitize.URL(r.URL)), slog.String("method", r.Method), slog.String("remote", r.RemoteAddr))
 			_ = response.NotFound(nil).Render(w)
 			return
 		}
@@ -173,14 +177,60 @@ func restServer(d *Daemon) *http.Server {
 	d.createCmd(router, "", acmeChallengeCmd)
 
 	return &http.Server{
-		Handler:     router,
-		ConnContext: request.SaveConnectionInContext,
-		IdleTimeout: 30 * time.Second,
+		Handler:           workerBodyDeadline(router, workerBodyReadTimeout),
+		ConnContext:       request.SaveConnectionInContext,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       30 * time.Second,
 		TLSConfig: &tls.Config{
 			NextProtos: []string{"h2", "http/1.1"},
 			ClientAuth: tls.RequestClientCert,
 		},
 	}
+}
+
+var workerBodyReadTimeout = 30 * time.Second
+
+// Install the deadline before authentication, which can read the logs form.
+func workerBodyDeadline(router *http.ServeMux, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.Body != http.NoBody {
+			_, pattern := router.Handler(r)
+			switch pattern {
+			case "/internal/" + workerUpdateCmd.Path, "/internal/" + workerLoginCmd.Path, "/internal/" + workerLogsCmd.Path:
+				controller := http.NewResponseController(w)
+				err := controller.SetReadDeadline(time.Now().Add(timeout))
+				if err != nil {
+					_ = response.SmartError(incusAPI.StatusErrorf(http.StatusServiceUnavailable, "Worker request read deadline unavailable")).Render(w)
+					return
+				}
+
+				// Keep the original body visible to net/http's connection reuse checks.
+				r = r.WithContext(r.Context())
+				r.Body = &workerDeadlineBody{ReadCloser: r.Body, controller: controller}
+			}
+		}
+
+		router.ServeHTTP(w, r)
+	})
+}
+
+type workerDeadlineBody struct {
+	io.ReadCloser
+	controller *http.ResponseController
+}
+
+// Leave incomplete bodies under the deadline while HTTP/1 drains them.
+func (b *workerDeadlineBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF && b.controller != nil {
+		clearErr := b.controller.SetReadDeadline(time.Time{})
+		b.controller = nil
+		if clearErr != nil {
+			slog.Warn("Failed to clear worker request read deadline")
+		}
+	}
+
+	return n, err
 }
 
 type uiHTTPDir struct {

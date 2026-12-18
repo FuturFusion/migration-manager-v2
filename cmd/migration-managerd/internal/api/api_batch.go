@@ -3,21 +3,19 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
-	incusAPI "github.com/lxc/incus/v7/shared/api"
-
 	"github.com/FuturFusion/migration-manager/internal/migration"
 	"github.com/FuturFusion/migration-manager/internal/server/auth"
 	"github.com/FuturFusion/migration-manager/internal/server/response"
 	"github.com/FuturFusion/migration-manager/internal/server/util"
-	"github.com/FuturFusion/migration-manager/internal/source"
 	"github.com/FuturFusion/migration-manager/internal/target"
 	"github.com/FuturFusion/migration-manager/internal/transaction"
 	"github.com/FuturFusion/migration-manager/shared/api"
@@ -324,6 +322,10 @@ func batchesPost(d *Daemon, r *http.Request) response.Response {
 func batchDelete(d *Daemon, r *http.Request) response.Response {
 	name := r.PathValue("name")
 
+	// The delete must not run between a watchdog check and its recovery claim.
+	workerLock.Lock()
+	defer workerLock.Unlock()
+
 	var batch api.Batch
 	err := transaction.Do(r.Context(), func(ctx context.Context) error {
 		b, err := d.batch.GetByName(ctx, name)
@@ -337,6 +339,44 @@ func batchDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		batch = b.ToAPI(windows)
+
+		entries, err := d.queue.GetAllByBatch(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		for _, q := range entries {
+			// Not while an operation owns an entry, for example its cancel. This retryable refusal comes first: the
+			// owner's operation can end the refusals below. The lookup does not wait: this transaction holds the database.
+			err = d.owners.Busy(q.InstanceUUID)
+			if err != nil {
+				return fmt.Errorf("Cannot delete batch %q: %w", name, err)
+			}
+		}
+
+		err = b.CheckReset(ctx, d.owners, d.queue)
+		if err != nil {
+			return err
+		}
+
+		for _, q := range entries {
+			err := q.CheckObligations()
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, q := range entries {
+			if q.WorkerRecoverySince.Valid {
+				return fmt.Errorf("The recovery of the worker of instance %q is not finished: %w", q.InstanceUUID, migration.ErrOperationNotPermitted)
+			}
+
+			// The queue rows go with the batch: a worker that still copies would lose its admission, its watchdog and
+			// its source restore (#235).
+			if q.IsMigrating() {
+				return fmt.Errorf("Cannot delete batch %q: the queue entry of instance %q is in a migration phase (%s), cancel its active entries first: %w", name, q.InstanceUUID, q.MigrationStatus, migration.ErrOperationNotPermitted)
+			}
+		}
 
 		return d.batch.DeleteByName(ctx, name)
 	})
@@ -475,6 +515,11 @@ func batchPut(d *Daemon, r *http.Request) response.Response {
 	currentBatch, err := d.batch.GetByName(ctx, name)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed to get batch %q: %w", name, err))
+	}
+
+	err = currentBatch.CheckReset(ctx, d.owners, d.queue)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	currentWindows, err := d.window.GetAllByBatch(ctx, name)
@@ -714,25 +759,20 @@ func batchStartPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(fmt.Errorf("Worker endpoint cannot use a wildcard address: %q", d.getWorkerEndpoint()))
 	}
 
-	var batch api.Batch
-	err = transaction.Do(r.Context(), func(ctx context.Context) error {
-		b, err := d.batch.StartBatchByName(ctx, batchName, d.window, d.network, d.queue)
-		if err != nil {
-			return err
-		}
-
-		windows, err := d.window.GetAllByBatch(ctx, batchName)
-		if err != nil {
-			return err
-		}
-
-		batch = b.ToAPI(windows)
-
-		return nil
-	})
+	// The start runs its placement scriptlets with no transaction and manages its own transactions.
+	b, err := d.batch.StartBatchByName(r.Context(), batchName, d.window, d.network, d.queue)
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// The batch has started: a failed read for the lifecycle event does not change that, so it is only logged.
+	windows, err := d.window.GetAllByBatch(r.Context(), batchName)
+	if err != nil {
+		slog.Warn("Failed to read the migration windows of a started batch", slog.String("batch", batchName), slog.Any("error", err))
+		windows = nil
+	}
+
+	batch := b.ToAPI(windows)
 
 	d.logHandler.SendLifecycle(r.Context(), event.NewBatchEvent(event.BatchStarted, r, batch, batch.Name))
 
@@ -795,11 +835,21 @@ func batchStopPost(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponse(true, nil)
 }
 
-// swagger:operation POST /1.0/batches/{name}/reset batches batches_reset_post
+func cleanupTargetVM(ctx context.Context, t target.Target, name string, placement api.Placement, owner target.Owner, requireWorkerVolume bool) error {
+	err := t.CleanupVM(ctx, name, owner, requireWorkerVolume)
+	if target.CleanupOutcome(err) == target.CleanupUncertain {
+		slog.Warn("Cleanup refused: ownership does not match this queue entry. Verify the target manually.", slog.String("instance", name), slog.String("project", placement.TargetProject), slog.String("target", placement.TargetName))
+	}
+
+	return err
+}
+
+// swagger:operation POST /1.0/batches/{name}/:reset batches batches_reset_post
 //
 //	Reset a batch
 //
 //	Resets a batch, removes all queue entries, and cleans up incomplete target VMs and volumes.
+//	While settling, metadata.message is "The reset completes when the source restores settle."
 //
 //	---
 //	produces:
@@ -817,133 +867,91 @@ func batchStopPost(d *Daemon, r *http.Request) response.Response {
 //	    x-example: "1"
 //	responses:
 //	  "200":
-//	    $ref: "#/responses/EmptySyncResponse"
+//	    $ref: "#/responses/RestoreResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
+//	  "503":
+//	    description: Another operation owns a queue entry
 func batchResetPost(d *Daemon, r *http.Request) response.Response {
+	// Read the request before the lock: a slow request body must not hold the worker lock.
 	name := r.PathValue("name")
 	force := r.FormValue("force") == "1"
-	var apiBatch api.Batch
-	err := transaction.Do(r.Context(), func(ctx context.Context) error {
-		// Get a record of all queue entries before we wipe the records.
-		entries, err := d.queue.GetAllByBatch(ctx, name)
-		if err != nil {
-			return err
-		}
 
-		batch, err := d.batch.ResetBatchByName(ctx, name, d.queue, d.source, d.target, force)
-		if err != nil {
-			return err
-		}
-
-		windows, err := d.window.GetAllByBatch(ctx, name)
-		if err != nil {
-			return err
-		}
-
-		apiBatch = batch.ToAPI(windows)
-
-		// Get the list of VMs to to clean up.
-		instances, err := d.instance.GetAllQueued(ctx, entries)
-		if err != nil {
-			return err
-		}
-
-		instMap := make(map[uuid.UUID]migration.Instance, len(instances))
-		for _, inst := range instances {
-			instMap[inst.UUID] = inst
-		}
-
-		// Get the list of targets for the VMs to clean up according to the queue entry placement.
-		targets, err := d.target.GetAll(ctx)
-		if err != nil {
-			return err
-		}
-
-		sources, err := d.source.GetAll(ctx)
-		if err != nil {
-			return err
-		}
-
-		targetMap := make(map[string]migration.Target, len(targets))
-		for _, t := range targets {
-			targetMap[t.Name] = t
-		}
-
-		sourceMap := make(map[string]migration.Source, len(sources))
-		for _, s := range sources {
-			sourceMap[s.Name] = s
-		}
-
-		for _, q := range entries {
-			inst := instMap[q.InstanceUUID]
-			t, ok := targetMap[q.Placement.TargetName]
-			if ok {
-				it, err := target.NewTarget(t.ToAPI())
-				if err != nil {
-					return err
-				}
-
-				ctx, cancel := context.WithTimeout(ctx, it.Timeout())
-				err = it.Connect(ctx)
-				if err != nil {
-					cancel()
-					return err
-				}
-
-				err = it.SetProject(q.Placement.TargetProject)
-				if err != nil {
-					cancel()
-					return err
-				}
-
-				// Only remove VMs with a worker volume,
-				// in case we are resetting a completed or errored batch where some VMs have already completed migration.
-				if q.MigrationStatus != api.MIGRATIONSTATUS_FINISHED {
-					err = it.CleanupVM(ctx, inst.GetName(), !force)
-					cancel()
-					if err != nil && !incusAPI.StatusErrorCheck(err, http.StatusNotFound) {
-						return err
-					}
-				}
-
-				cancel()
-			}
-
-			// Power back on source VMs that were powered on for unfinished queue entries.
-			s, ok := sourceMap[inst.Source]
-			if ok && q.Placement.Running && q.MigrationStatus != api.MIGRATIONSTATUS_FINISHED {
-				is, err := source.NewVMSource(s.ToAPI())
-				if err != nil {
-					return err
-				}
-
-				ctx, cancel := context.WithTimeout(ctx, is.Timeout())
-				err = is.Connect(ctx)
-				if err != nil {
-					cancel()
-					return err
-				}
-
-				err = is.PowerOnVM(ctx, inst.Properties.Location)
-				cancel()
-				if err != nil && !source.IsVMwareNotFoundErr(err) {
-					return err
-				}
-			}
-		}
-
-		return nil
-	})
+	workerLock.Lock()
+	reset, err := d.resets.Begin(r.Context(), name, force)
+	workerLock.Unlock()
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	d.logHandler.SendLifecycle(r.Context(), event.NewBatchEvent(event.BatchReset, r, apiBatch, apiBatch.Name))
+	ctx := context.WithoutCancel(r.Context())
+	batch, settling, err := d.runReset(ctx, reset)
+	if err != nil {
+		return response.SmartError(err)
+	}
 
-	return response.SyncResponse(true, nil)
+	if settling {
+		return settlingResponse("The reset completes when the source restores settle.")
+	}
+
+	d.sendBatchReset(ctx, r, batch)
+
+	return response.EmptySyncResponse
+}
+
+func (d *Daemon) sendBatchReset(ctx context.Context, r *http.Request, batch *migration.Batch) {
+	name := batch.Name
+	windows, err := d.window.GetAllByBatch(ctx, name)
+	if err != nil {
+		slog.Warn("Failed to read migration windows after reset", slog.String("batch", name), slog.Any("error", err))
+	}
+
+	d.logHandler.SendLifecycle(ctx, event.NewBatchEvent(event.BatchReset, r, batch.ToAPI(windows), name))
+}
+
+func (d *Daemon) runReset(ctx context.Context, reset *migration.BatchReset) (*migration.Batch, bool, error) {
+	defer reset.Release()
+
+	var settling bool
+	var pending error
+	for _, c := range reset.Members() {
+		q := c.Entry()
+		if q.ResetDone() {
+			continue
+		}
+
+		err := d.resetMember(ctx, c)
+		if err != nil {
+			pending = errors.Join(pending, fmt.Errorf("Instance %q: %w", q.InstanceUUID, err))
+		} else if c.Entry().Obligations == migration.RestoreOwed {
+			settling = true
+		}
+	}
+
+	if pending != nil {
+		return nil, false, fmt.Errorf("Batch reset incomplete, run the reset again: %v", pending)
+	}
+
+	if settling {
+		return nil, true, nil
+	}
+
+	batch, err := reset.Finish(ctx)
+	return batch, false, err
+}
+
+func (d *Daemon) resetMember(ctx context.Context, c *migration.Cancellation) error {
+	q := c.Entry()
+	if q.MigrationStatus != api.MIGRATIONSTATUS_CANCELED {
+		err := c.Commit(ctx, true, d.stopCopyingWorker)
+		if err != nil {
+			return err
+		}
+	}
+
+	return d.finishCancellation(ctx, c, c.Entry().Obligations, 0)
 }

@@ -125,6 +125,27 @@ func (_d SourceRepoWithSlog) GetByName(ctx context.Context, name string) (sp1 *_
 	return _d._base.GetByName(ctx, name)
 }
 
+// MarkLoginRefused implements _sourceMigration.SourceRepo
+func (_d SourceRepoWithSlog) MarkLoginRefused(ctx context.Context, name string, original _sourceMigration.RefusedLoginProperties) (b1 bool, err error) {
+	_d._log.With(
+		slog.Any("ctx", ctx),
+		slog.String("name", name),
+		slog.Any("original", original),
+	).Debug("SourceRepoWithSlog: calling MarkLoginRefused")
+	defer func() {
+		log := _d._log.With(
+			slog.Bool("b1", b1),
+			slog.Any("err", err),
+		)
+		if err != nil {
+			log.Error("SourceRepoWithSlog: method MarkLoginRefused returned an error")
+		} else {
+			log.Debug("SourceRepoWithSlog: method MarkLoginRefused finished")
+		}
+	}()
+	return _d._base.MarkLoginRefused(ctx, name, original)
+}
+
 // Rename implements _sourceMigration.SourceRepo
 func (_d SourceRepoWithSlog) Rename(ctx context.Context, oldName string, newName string) (err error) {
 	_d._log.With(

@@ -16,6 +16,7 @@ import IncusAgentSettings from "components/IncusAgentSettings";
 import { IncusAgentConfig } from "types/incusAgent";
 import { InstanceOverrideFormValues } from "types/instance";
 import { APIResponse } from "types/response";
+import { coldMigrationWarning } from "util/batch";
 import {
   bytesToHumanReadable,
   hasOverride,
@@ -256,6 +257,7 @@ const InstanceOverrides: FC = () => {
           <Form.Control.Feedback type="invalid">
             {formik.errors.ignore_restrictions}
           </Form.Control.Feedback>
+          <Form.Text>{coldMigrationWarning}</Form.Text>
         </Form.Group>
         <Form.Group className="mb-3" controlId="cpus">
           <Form.Label>Num VCPUS</Form.Label>

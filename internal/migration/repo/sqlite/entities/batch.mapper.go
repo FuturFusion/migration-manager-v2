@@ -13,27 +13,27 @@ import (
 )
 
 var batchObjects = RegisterStmt(`
-SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults
+SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults, batches.reset_since
   FROM batches
   ORDER BY batches.name
 `)
 
 var batchObjectsByID = RegisterStmt(`
-SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults
+SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults, batches.reset_since
   FROM batches
   WHERE ( batches.id = ? )
   ORDER BY batches.name
 `)
 
 var batchObjectsByName = RegisterStmt(`
-SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults
+SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults, batches.reset_since
   FROM batches
   WHERE ( batches.name = ? )
   ORDER BY batches.name
 `)
 
 var batchObjectsByStatus = RegisterStmt(`
-SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults
+SELECT batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults, batches.reset_since
   FROM batches
   WHERE ( batches.status = ? )
   ORDER BY batches.name
@@ -58,13 +58,13 @@ SELECT batches.id FROM batches
 `)
 
 var batchCreate = RegisterStmt(`
-INSERT INTO batches (name, status, status_message, include_expression, start_date, constraints, config, defaults)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO batches (name, status, status_message, include_expression, start_date, constraints, config, defaults, reset_since)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
 
 var batchUpdate = RegisterStmt(`
 UPDATE batches
-  SET name = ?, status = ?, status_message = ?, include_expression = ?, start_date = ?, constraints = ?, config = ?, defaults = ?
+  SET name = ?, status = ?, status_message = ?, include_expression = ?, start_date = ?, constraints = ?, config = ?, defaults = ?, reset_since = ?
  WHERE id = ?
 `)
 
@@ -156,7 +156,7 @@ func GetBatch(ctx context.Context, db dbtx, name string) (_ *migration.Batch, _e
 // batchColumns returns a string of column names to be used with a SELECT statement for the entity.
 // Use this function when building statements to retrieve database entries matching the Batch entity.
 func batchColumns() string {
-	return "batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults"
+	return "batches.id, batches.name, batches.status, batches.status_message, batches.include_expression, batches.start_date, batches.constraints, batches.config, batches.defaults, batches.reset_since"
 }
 
 // getBatches can be used to run handwritten sql.Stmts to return a slice of objects.
@@ -168,7 +168,7 @@ func getBatches(ctx context.Context, stmt *sql.Stmt, args ...any) ([]migration.B
 		var constraintsStr string
 		var configStr string
 		var defaultsStr string
-		err := scan(&b.ID, &b.Name, &b.Status, &b.StatusMessage, &b.IncludeExpression, &b.StartDate, &constraintsStr, &configStr, &defaultsStr)
+		err := scan(&b.ID, &b.Name, &b.Status, &b.StatusMessage, &b.IncludeExpression, &b.StartDate, &constraintsStr, &configStr, &defaultsStr, &b.ResetSince)
 		if err != nil {
 			return err
 		}
@@ -210,7 +210,7 @@ func getBatchesRaw(ctx context.Context, db dbtx, sql string, args ...any) ([]mig
 		var constraintsStr string
 		var configStr string
 		var defaultsStr string
-		err := scan(&b.ID, &b.Name, &b.Status, &b.StatusMessage, &b.IncludeExpression, &b.StartDate, &constraintsStr, &configStr, &defaultsStr)
+		err := scan(&b.ID, &b.Name, &b.Status, &b.StatusMessage, &b.IncludeExpression, &b.StartDate, &constraintsStr, &configStr, &defaultsStr, &b.ResetSince)
 		if err != nil {
 			return err
 		}
@@ -457,7 +457,7 @@ func CreateBatch(ctx context.Context, db dbtx, object migration.Batch) (_ int64,
 		_err = mapErr(_err, "Batch")
 	}()
 
-	args := make([]any, 8)
+	args := make([]any, 9)
 
 	// Populate the statement arguments.
 	args[0] = object.Name
@@ -483,6 +483,7 @@ func CreateBatch(ctx context.Context, db dbtx, object migration.Batch) (_ int64,
 	}
 
 	args[7] = marshaledDefaults
+	args[8] = object.ResetSince
 
 	// Prepared statement to use.
 	stmt, err := Stmt(db, batchCreate)
@@ -540,7 +541,7 @@ func UpdateBatch(ctx context.Context, db tx, name string, object migration.Batch
 		return err
 	}
 
-	result, err := stmt.Exec(object.Name, object.Status, object.StatusMessage, object.IncludeExpression, object.StartDate, marshaledConstraints, marshaledConfig, marshaledDefaults, id)
+	result, err := stmt.Exec(object.Name, object.Status, object.StatusMessage, object.IncludeExpression, object.StartDate, marshaledConstraints, marshaledConfig, marshaledDefaults, object.ResetSince, id)
 	if err != nil {
 		return fmt.Errorf("Update \"batches\" entry failed: %w", err)
 	}

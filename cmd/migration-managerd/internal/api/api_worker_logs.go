@@ -44,29 +44,16 @@ func workerLogsAuthenticate(d *Daemon, w http.ResponseWriter, r *http.Request) (
 	r.Body = http.MaxBytesReader(w, r.Body, workerLogUploadLimit)
 	err := r.ParseForm()
 	if err != nil {
-		return nil, err
-	}
-
-	instance, err := uuid.Parse(r.PathValue("uuid"))
-	if err != nil {
-		return nil, err
-	}
-
-	instKey := r.Form.Get("instance")
-	if instKey != "" {
-		queryUUID, err := uuid.Parse(instKey)
-		if err != nil {
-			return nil, err
+		var sizeErr *http.MaxBytesError
+		if errors.As(err, &sizeErr) {
+			return nil, sizeErr
 		}
 
-		if instance != queryUUID {
-			return nil, fmt.Errorf("Instance query parameter does not match worker path")
-		}
+		return nil, fmt.Errorf("Failed to parse request form")
 	}
 
-	// Bind token lookup to this destination using the existing instance parameter.
-	r.Form.Set("instance", instance.String())
-	return TokenAuthenticate(d, w, r)
+	// Bind token lookup to the instance of the request path.
+	return workerPathAuthenticate(d, w, r)
 }
 
 func workerLogsPost(d *Daemon, r *http.Request) response.Response {

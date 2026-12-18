@@ -206,6 +206,25 @@ func (_d QueueRepoWithSlog) GetByInstanceUUID(ctx context.Context, id uuid.UUID)
 	return _d._base.GetByInstanceUUID(ctx, id)
 }
 
+// MarkHeartbeatCapable implements _sourceMigration.QueueRepo
+func (_d QueueRepoWithSlog) MarkHeartbeatCapable(ctx context.Context, queueID int64) (err error) {
+	_d._log.With(
+		slog.Any("ctx", ctx),
+		slog.Int64("queueID", queueID),
+	).Debug("QueueRepoWithSlog: calling MarkHeartbeatCapable")
+	defer func() {
+		log := _d._log.With(
+			slog.Any("err", err),
+		)
+		if err != nil {
+			log.Error("QueueRepoWithSlog: method MarkHeartbeatCapable returned an error")
+		} else {
+			log.Debug("QueueRepoWithSlog: method MarkHeartbeatCapable finished")
+		}
+	}()
+	return _d._base.MarkHeartbeatCapable(ctx, queueID)
+}
+
 // Update implements _sourceMigration.QueueRepo
 func (_d QueueRepoWithSlog) Update(ctx context.Context, entry _sourceMigration.QueueEntry) (err error) {
 	_d._log.With(

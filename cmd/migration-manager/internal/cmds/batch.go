@@ -476,13 +476,12 @@ func (c *cmdBatchReset) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Reset the batch.
-	_, _, err = c.global.doHTTPRequestV1("/batches/"+name+"/:reset", http.MethodPost, query, nil)
+	resp, _, err := c.global.doHTTPRequestV1("/batches/"+name+"/:reset", http.MethodPost, query, nil)
 	if err != nil {
 		return err
 	}
 
-	cmd.Printf("Successfully reset batch %q.\n", name)
-	return nil
+	return printRestoreResult(cmd, resp, fmt.Sprintf("Successfully reset batch %q.\n", name))
 }
 
 // Edit the batch.
@@ -506,6 +505,12 @@ func (c *cmdBatchEdit) Command() *cobra.Command {
 func (c *cmdBatchEdit) helpTemplate() string {
 	return `### This is a YAML representation of batch configuration.
 ### Any line starting with a '# will be ignored.
+###
+### config.instance_restriction_overrides.allow_no_background_import:
+### ` + api.ColdMigrationWarning + `
+###
+### config.instance_restriction_overrides.allow_existing_snapshots:
+### ` + api.ExistingSnapshotsWarning + `
 ###`
 }
 
@@ -572,6 +577,14 @@ func (c *cmdBatchEdit) Run(cmd *cobra.Command, args []string) error {
 	_, _, err = c.global.doHTTPRequestV1("/batches/"+args[0], http.MethodPut, "", b)
 	if err != nil {
 		return err
+	}
+
+	if newdata.Config.RestrictionOverrides.AllowNoBackgroundImport {
+		cmd.PrintErrln("Warning: " + api.ColdMigrationWarning)
+	}
+
+	if newdata.Config.RestrictionOverrides.AllowExistingSnapshots {
+		cmd.PrintErrln("Warning: " + api.ExistingSnapshotsWarning)
 	}
 
 	return nil

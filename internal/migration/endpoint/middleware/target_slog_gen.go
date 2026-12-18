@@ -45,6 +45,24 @@ func (_d TargetEndpointWithSlog) Connect(ctx context.Context) (err error) {
 	return _d._base.Connect(ctx)
 }
 
+// Disconnect implements _sourceMigration.TargetEndpoint
+func (_d TargetEndpointWithSlog) Disconnect(ctx context.Context) (err error) {
+	_d._log.With(
+		slog.Any("ctx", ctx),
+	).Debug("TargetEndpointWithSlog: calling Disconnect")
+	defer func() {
+		log := _d._log.With(
+			slog.Any("err", err),
+		)
+		if err != nil {
+			log.Error("TargetEndpointWithSlog: method Disconnect returned an error")
+		} else {
+			log.Debug("TargetEndpointWithSlog: method Disconnect finished")
+		}
+	}()
+	return _d._base.Disconnect(ctx)
+}
+
 // DoBasicConnectivityCheck implements _sourceMigration.TargetEndpoint
 func (_d TargetEndpointWithSlog) DoBasicConnectivityCheck() (e1 api.ExternalConnectivityStatus, cp1 *x509.Certificate) {
 	_d._log.Debug("TargetEndpointWithSlog: calling DoBasicConnectivityCheck")

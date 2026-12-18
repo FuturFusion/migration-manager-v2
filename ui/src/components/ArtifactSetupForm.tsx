@@ -17,12 +17,8 @@ const ArtifactSetupForm: FC<Props> = ({ onSubmit }) => {
   const validateForm = (values: ArtifactSetupFormValues) => {
     const errors: Partial<Record<keyof ArtifactSetupFormValues, string>> = {};
 
-    if (!values.vmwareSDK) {
-      errors.vmwareSDK = "VMware SDK file is required";
-    }
-
-    if (!values.virtio) {
-      errors.virtio = "Virtio ISO file is required";
+    if (!values.vmwareSDK && !values.virtio) {
+      errors.vmwareSDK = "Select at least one artifact to upload";
     }
 
     return errors;
@@ -41,7 +37,9 @@ const ArtifactSetupForm: FC<Props> = ({ onSubmit }) => {
       <div>
         <Form noValidate>
           <Form.Group className="mb-3" controlId="vmwareSDK">
-            <Form.Label>VMware SDK tarball</Form.Label>
+            <Form.Label>
+              VMware SDK tarball (needed for migrations using VMware VDDK)
+            </Form.Label>
             <Form.Control
               type="file"
               size="sm"
@@ -60,7 +58,7 @@ const ArtifactSetupForm: FC<Props> = ({ onSubmit }) => {
             </Form.Control.Feedback>
           </Form.Group>
           <Form.Group className="mb-3" controlId="virtio">
-            <Form.Label>VirtIO drivers ISO</Form.Label>
+            <Form.Label>VirtIO drivers ISO (needed for Windows VMs)</Form.Label>
             <Form.Control
               type="file"
               size="sm"

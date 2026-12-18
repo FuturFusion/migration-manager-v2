@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	incusAPI "github.com/lxc/incus/v7/shared/api"
 	"github.com/stretchr/testify/require"
 
 	"github.com/FuturFusion/migration-manager/internal/migration"
@@ -39,6 +42,7 @@ func TestBatchAPI_reset(t *testing.T) {
 
 		wantStatus       api.BatchStatusType
 		cleanupVMs       []string
+		refuseCleanup    []string
 		powerOnVMs       []string
 		wantQueueEntries int
 	}{
@@ -79,13 +83,49 @@ func TestBatchAPI_reset(t *testing.T) {
 				return v
 			}(),
 
-			powerOnVMs: func() (v []string) {
+			powerOnVMs: []string{"vm1", "vm2", "vm3", "vm4", "vm5", "vm6", "vm7", "vm8", "vm9", "vm11"},
+
+			wantQueueEntries: 0,
+		},
+		{
+			name:   "success - clear all queue entries with force flag, two cleanups refused (instances of other queue entries)",
+			status: api.BATCHSTATUS_RUNNING,
+			force:  true,
+			vms: vms{true: func() (v []string) {
+				for i := range 12 {
+					v = append(v, "vm"+strconv.Itoa(i+1))
+				}
+
+				return v
+			}()},
+
+			queue: queue{
+				api.MIGRATIONSTATUS_BLOCKED:           {"vm1"},
+				api.MIGRATIONSTATUS_WAITING:           {"vm2"},
+				api.MIGRATIONSTATUS_CREATING:          {"vm3"},
+				api.MIGRATIONSTATUS_BACKGROUND_IMPORT: {"vm4"},
+				api.MIGRATIONSTATUS_IDLE:              {"vm5"},
+				api.MIGRATIONSTATUS_FINAL_IMPORT:      {"vm6"},
+				api.MIGRATIONSTATUS_POST_IMPORT:       {"vm7"},
+				api.MIGRATIONSTATUS_WORKER_DONE:       {"vm8"},
+				api.MIGRATIONSTATUS_ERROR:             {"vm9"},
+				api.MIGRATIONSTATUS_CANCELED:          {"vm10"},
+				api.MIGRATIONSTATUS_CONFLICT:          {"vm11"},
+				api.MIGRATIONSTATUS_FINISHED:          {"vm12"}, // Should not be cleaned up.
+			},
+
+			refuseCleanup:  []string{"vm3", "vm7"},
+			wantHTTPStatus: http.StatusOK,
+			wantStatus:     api.BATCHSTATUS_DEFINED,
+			cleanupVMs: func() (v []string) {
 				for i := range 11 {
 					v = append(v, "vm"+strconv.Itoa(i+1))
 				}
 
 				return v
 			}(),
+
+			powerOnVMs: []string{"vm1", "vm2", "vm4", "vm5", "vm6", "vm8", "vm9", "vm11"},
 
 			wantQueueEntries: 0,
 		},
@@ -136,13 +176,7 @@ func TestBatchAPI_reset(t *testing.T) {
 				return v
 			}(),
 
-			powerOnVMs: func() (v []string) {
-				for i := range 6 {
-					v = append(v, "vm"+strconv.Itoa(i+1+6))
-				}
-
-				return v
-			}(),
+			powerOnVMs: []string{"vm7", "vm8", "vm9", "vm11"},
 
 			wantQueueEntries: 0,
 		},
@@ -178,13 +212,7 @@ func TestBatchAPI_reset(t *testing.T) {
 				return v
 			}(),
 
-			powerOnVMs: func() (v []string) {
-				for i := range 8 {
-					v = append(v, "vm"+strconv.Itoa(i+1))
-				}
-
-				return v
-			}(),
+			powerOnVMs: []string{"vm1", "vm2", "vm3", "vm4", "vm5", "vm6", "vm8"},
 
 			wantQueueEntries: 0,
 		},
@@ -223,6 +251,7 @@ func TestBatchAPI_reset(t *testing.T) {
 
 	defaultTargetEndpoint := func(api.Target) (migration.TargetEndpoint, error) {
 		return &mock.TargetEndpointMock{
+			DisconnectFunc:             func(context.Context) error { return nil },
 			ConnectFunc:                func(ctx context.Context) error { return nil },
 			IsWaitingForOIDCTokensFunc: func() bool { return false },
 			DoBasicConnectivityCheckFunc: func() (api.ExternalConnectivityStatus, *x509.Certificate) {
@@ -299,6 +328,11 @@ func TestBatchAPI_reset(t *testing.T) {
 				}
 			}
 
+			namesByUUID := map[uuid.UUID]string{}
+			for name, id := range uuidsByName {
+				namesByUUID[id] = name
+			}
+
 			statesByName := map[string]api.MigrationStatusType{}
 			for state, vms := range tc.queue {
 				for _, vm := range vms {
@@ -328,27 +362,53 @@ func TestBatchAPI_reset(t *testing.T) {
 					TimeoutFunc:    func() time.Duration { return time.Second },
 					GetNameFunc:    func() string { return tgt.Name },
 					ConnectFunc:    func(ctx context.Context) error { return nil },
+					DisconnectFunc: func(ctx context.Context) error { return nil },
 					SetProjectFunc: func(project string) error { return nil },
-					CleanupVMFunc: func(ctx context.Context, name string, requireWorkerVolume bool) error {
+					GetInstanceFunc: func(string) (*incusAPI.Instance, string, error) {
+						return nil, "", incusAPI.StatusErrorf(http.StatusNotFound, "Worker gone")
+					},
+					CleanupCreationVolumesFunc: func(context.Context, migration.Instance, api.Placement, target.Owner, string) error {
+						return nil
+					},
+					FindOwnedVolumesFunc: func(context.Context, target.Owner) ([]target.OwnedVolume, error) {
+						return nil, nil
+					},
+					CleanupVMFunc: func(ctx context.Context, name string, owner target.Owner, requireWorkerVolume bool) error {
+						require.NotEmpty(t, owner.ID)
 						status, ok := statesByName[name]
 						require.True(t, ok)
 						require.NotEqual(t, api.MIGRATIONSTATUS_FINISHED, status)
 						require.Contains(t, tc.cleanupVMs, name)
+						if slices.Contains(tc.refuseCleanup, name) {
+							return fmt.Errorf("Cleanup refused for instance %q: %w", name, target.ErrOwnershipRefused)
+						}
+
 						return nil
 					},
 				}, nil
 			}
 
+			connect, disconnect := trackSourceConnections(t)
+			var powered []string
 			source.NewVMSource = func(s api.Source) (source.Source, error) {
 				return &source.SourceMock{
-					TimeoutFunc: func() time.Duration { return time.Second },
-					GetNameFunc: func() string { return s.Name },
-					ConnectFunc: func(ctx context.Context) error { return nil },
-					PowerOnVMFunc: func(ctx context.Context, name string) error {
+					TimeoutFunc:    func() time.Duration { return time.Second },
+					GetNameFunc:    func() string { return s.Name },
+					ConnectFunc:    connect,
+					DisconnectFunc: disconnect,
+					IsRunningFunc: func(_ context.Context, id uuid.UUID) (bool, error) {
+						return slices.Contains(powered, namesByUUID[id]), nil
+					},
+					PowerOnVMFunc: func(ctx context.Context, instUUID uuid.UUID) error {
+						name, ok := namesByUUID[instUUID]
+						require.True(t, ok)
 						status, ok := statesByName[name]
 						require.True(t, ok)
 						require.NotEqual(t, api.MIGRATIONSTATUS_FINISHED, status)
+						require.NotEqual(t, api.MIGRATIONSTATUS_CANCELED, status)
+						require.NotContains(t, tc.refuseCleanup, name)
 						require.Contains(t, tc.powerOnVMs, name)
+						powered = append(powered, name)
 						return nil
 					},
 				}, nil
@@ -356,6 +416,17 @@ func TestBatchAPI_reset(t *testing.T) {
 
 			statusCode, _ := probeAPI(t, client, http.MethodPost, path, nil, nil)
 			require.Equal(t, tc.wantHTTPStatus, statusCode)
+			require.ElementsMatch(t, tc.powerOnVMs, powered)
+			if len(powered) > 0 {
+				require.True(t, currentBatch(t, d).ResetSince.Valid)
+				now := time.Now().UTC()
+				useClock(t, &now)
+				require.NoError(t, d.checkSilentWorkers(t.Context()))
+				now = now.Add(sourceRestoreSettle)
+				require.NoError(t, d.checkSilentWorkers(t.Context()))
+				require.ElementsMatch(t, tc.powerOnVMs, powered)
+			}
+
 			resultBatch, err := d.batch.GetByName(t.Context(), "b1")
 			require.NoError(t, err)
 			require.Equal(t, tc.wantStatus, resultBatch.Status)

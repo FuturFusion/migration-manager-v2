@@ -18,8 +18,21 @@ var acmeChallengeCmd = APIEndpoint{
 	Get: APIEndpointAction{Handler: acmeProvideChallenge, AllowUntrusted: true, Authenticator: UnixAuthenticate}, // Use UnixAuthenticate as this will be called mid-config change.
 }
 
+// acmeChallengeConfig returns the ACME configuration of a challenge for a configuration change in progress, or else
+// the committed one.
+func (d *Daemon) acmeChallengeConfig() api.SystemSecurityACME {
+	d.configLock.Lock()
+	defer d.configLock.Unlock()
+
+	if d.acmeChallenge != nil {
+		return *d.acmeChallenge
+	}
+
+	return d.config.Security.ACME
+}
+
 func acmeProvideChallenge(d *Daemon, r *http.Request) response.Response {
-	acmeCfg := d.config.Security.ACME
+	acmeCfg := d.acmeChallengeConfig()
 	if acmeCfg.Challenge != api.ACMEChallengeHTTP {
 		return response.NotFound(nil)
 	}

@@ -8,7 +8,6 @@ import {
   BsFillDatabaseFill,
 } from "react-icons/bs";
 import {
-  MdDescription,
   MdLogin,
   MdLogout,
   MdPersonOutline,
@@ -124,16 +123,6 @@ const Sidebar = () => {
                   </Navbar.Text>
                 </li>
               )}
-              <li>
-                <Nav.Link
-                  as={Link}
-                  to="https://docs.futurfusion.io/migration-manager/main/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <MdDescription /> Documentation
-                </Nav.Link>
-              </li>
               {isRunningIncusOS && (
                 <li>
                   <Nav.Link as={Link} to="/ui/os">
