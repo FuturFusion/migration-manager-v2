@@ -711,7 +711,7 @@ func TestMemoryGate_WorkerPeak(t *testing.T) {
 				})
 
 				ids := make([]uuid.UUID, 0, 4)
-				for _, name := range []string{"wbig1", "wbig2", "wbig3", "wbig4"} {
+				for _, name := range []string{"large1", "large2", "large3", "large4"} {
 					id := f.bigVM(t, name, "b1", 4*memoryGiB)
 					q := f.entry(t, id)
 					q.Placement.Running = running

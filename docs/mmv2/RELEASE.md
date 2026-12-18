@@ -22,7 +22,7 @@ installer selects it per kit for install, upgrade, backup and rollback.
 
 ## Build host
 
-The build VM `mmv2-build` (Debian 13, amd64), as root, with:
+The build VM (Debian 13, amd64), as root, with:
 
 - Go 1.26.12 in `/usr/local/go`, mkosi 25.3, `libnbd-dev` 1.22 or later, python3, binutils, curl, sudo;
 - `libwin-hivex-perl` (it gives `hivexregedit`; the worker tests run it on real Windows hives, and fail without it);
@@ -101,7 +101,7 @@ Keep a copy of each published RC in the project's release archive and check the 
 
 ## Publish a release
 
-Run as root on `mmv2-build`, with the scripts and `release-repo` of the RC's own commit: run them from a detached
+Run as root on the build VM, with the scripts and `release-repo` of the RC's own commit: run them from a detached
 worktree of that commit (below), never from a branch. Leave GitHub Actions off and never run GoReleaser. Use a
 GitHub credential with push access, so that the release listing includes drafts. Leave `MMV2_RELEASE_API` unset: it
 is for loopback tests with a test credential only.

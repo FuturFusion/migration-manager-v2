@@ -1776,7 +1776,7 @@ func TestAdmitCreations_CreationGetsTheWrittenEntry(t *testing.T) {
 
 func TestMeasureAdmission(t *testing.T) {
 	if os.Getenv("MMV2_MEASURE_ADMISSION") != "1" {
-		t.Skip("Set MMV2_MEASURE_ADMISSION=1 on mmv2-build")
+		t.Skip("Set MMV2_MEASURE_ADMISSION=1 on the build VM")
 	}
 
 	for _, name := range []string{"B1", "B3", "B4", "B5", "B8", "B9", "B11", "B12"} {

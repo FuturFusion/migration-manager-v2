@@ -28,7 +28,7 @@ func TestFitCopyProfileLimits(t *testing.T) {
 		count    int
 		note     string
 	}{
-		{name: "demo-win01: explicit 4 x 8 MiB, two disks, 48 MiB", props: api.VMwareProperties{NFCSessions: 4, NFCBufferSizeIn64KB: 32}, library: api.DISKLIBRARY_OPENVDDK, instance: two, sessions: 3, size: 32, note: "NFC sessions per disk lowered from 4 to 3 to fit the 48 MiB host NFC memory limit"},
+		{name: "two-disk Windows VM: explicit 4 x 8 MiB, two disks, 48 MiB", props: api.VMwareProperties{NFCSessions: 4, NFCBufferSizeIn64KB: 32}, library: api.DISKLIBRARY_OPENVDDK, instance: two, sessions: 3, size: 32, note: "NFC sessions per disk lowered from 4 to 3 to fit the 48 MiB host NFC memory limit"},
 		{name: "the same with three disks: two copy at the same time", props: api.VMwareProperties{NFCSessions: 4, NFCBufferSizeIn64KB: 32}, library: api.DISKLIBRARY_OPENVDDK, instance: three, sessions: 3, size: 32, note: "NFC sessions per disk lowered from 4 to 3 to fit the 48 MiB host NFC memory limit"},
 		{name: "the same with one disk fits unchanged", props: api.VMwareProperties{NFCSessions: 4, NFCBufferSizeIn64KB: 32}, library: api.DISKLIBRARY_OPENVDDK, instance: one, sessions: 4, size: 32},
 		{name: "exact fit is unchanged", props: api.VMwareProperties{NFCSessions: 3, NFCBufferSizeIn64KB: 32}, library: api.DISKLIBRARY_OPENVDDK, instance: two, sessions: 3, size: 32},

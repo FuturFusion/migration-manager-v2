@@ -45,29 +45,29 @@ proof; any leak of the project.
   through the vSphere API. The OpenVDDK authors report about 4 MiB per session with 2 MiB buffers and an unrecorded
   buffer count (16 sessions served, the 24th refused).
 - OpenVDDK reads the VMDK descriptor through the datastore file service and needs Datastore.FileManagement.
-- Lab: one dora host shared with a customer demo and other work; shared Incus clusters are off limits.
+- Lab: one lab host shared with other work; shared Incus clusters are off limits.
 
 ## 4. Lab
 
-**L1 Target.** Dedicated `mmv2-target` VM: Ubuntu 24.04 + Incus with verified nested virtualization, proposed
-10.99.0.14 (address verified against lab assignments, not only by ping). Start: 16 vCPU, 32 GiB RAM, 64 GiB system disk,
+**L1 Target.** A dedicated target VM: Ubuntu 24.04 + Incus with verified nested virtualization, on a fixed address
+(verified against the lab assignments, not only by ping). Start: 16 vCPU, 32 GiB RAM, 64 GiB system disk,
 data pool on a ZFS zvol sized for the small fixtures plus validation data and snapshot headroom. Before the wave, a
-combined dora resource budget (source ESXi, target guests, workers, shared workloads) is established; the wave is resized
+combined lab host resource budget (source ESXi, target guests, workers, shared workloads) is established; the wave is resized
 or reduced if needed. Every test batch sets an explicit migration network.
 
-**L2 Source.** A separate nested ESXi 8.0 U3 `mmv2-esxi` (QEMU + own systemd unit, installed from the 8.0U3 ISO with a
+**L2 Source.** A separate nested ESXi 8.0 U3 source host (QEMU + own systemd unit, installed from the 8.0U3 ISO with a
 kickstart, evaluation mode); the demo ESXi stays unchanged. VMFS6 on a ZFS zvol, virtual NVMe first, a proven SCSI
 controller if NVMe fails. Controller and NIC models are chosen only after driver support and sustained throughput are
 proven. Prefer two vmxnet3 NICs; a dedicated NFC vmknic/tag only after proof that NFC traffic follows it. Cache settings
-keep flush semantics and stay fixed across comparisons. Source mode decision rule: use `mmv2-esxi` as a STANDALONE ESXi
+keep flush semantics and stay fixed across comparisons. Source mode decision rule: use that host as a STANDALONE ESXi
 source if MM supports that (verify first); otherwise establish a vCenter arrangement whose inventory visibility meets
-the privacy constraint. The shared dora vCenter is not used. This is a block-backed VMFS performance surrogate, not FC
+the privacy constraint. The shared lab vCenter is not used. This is a block-backed VMFS performance surrogate, not FC
 protocol equivalence.
 
 **L3 Lab capacity.** Before performance comparisons: measure source datastore reads, ESXi-to-worker networking and
 target writes with verified tools and recorded cache conditions; take a short stock NFC reference. >=3x the stock
 per-disk rate is an initial sizing target only. Validate against the fastest candidate and the aggregate demand at the
-planned concurrency, with simultaneous source reads and target writes, while watching dora storage, CPU, memory and
+planned concurrency, with simultaneous source reads and target writes, while watching the lab host storage, CPU, memory and
 network. A limiting lab component means lower concurrency or a result labelled lab-limited.
 
 **L4 Data.** Deterministic seeded data with a declared compressibility mix, separately identified sparse and zero
@@ -307,7 +307,7 @@ before acquiring ownership and reserving resources. Unlimited workers can still 
 The forecast takes no worker lock and reads no worker contact. Dispatch decides again at poll time. Each forecast
 evaluates a constraint expression once per instance (a matcher that getNextWindow takes from the forecast's view only;
 the dispatch keeps Instance.MatchesCriteria), because every evaluation compiles the expression and a pass resolves the
-same instances many times. Measure `admitCreations` on mmv2-build with 400 entries and stubbed capacity reads against a
+same instances many times. Measure `admitCreations` on the build VM with 400 entries and stubbed capacity reads against a
 one-second p95 target (`MMV2_MEASURE_ADMISSION=1`, `TestMeasureAdmission`; every measured disk is in a pool, so the
 storage gate reads its pool in every pass). On 2026-12-15, p95 ranged from 112 to 205 ms across the eight scenarios. A
 comparable run of five scenarios (one final-only batch, 400 entries, storage included) gave p95 96-207 ms with #273 and,
@@ -507,7 +507,7 @@ proposal.
 Per run: identity (revisions, image/library/plugin digests, profile, fixture seed, placement), work (virtual, populated,
 allocated, changed per pass, read/written, retries), time (queue, admission, preparation, snapshot, each disk/pass,
 shutdown, final copy, dry run, conversion, boot, readiness), resources (process CPU/RAM, worker network, source and target
-storage, dora contention), outcome (integrity, loaded library, actual transport, sessions, errors, cleanup). MiB/s
+storage, lab host contention), outcome (integrity, loaded library, actual transport, sessions, errors, cleanup). MiB/s
 throughout; logical, changed-byte and wire throughput kept apart; downtime bounded by the last source response and the
 first verified target response at 1 s probe resolution.
 
@@ -526,8 +526,8 @@ matrix B. Each run records the effective `inflight` and `request_bytes` and the 
 
 ## 9. Order
 
-1. Prior-art review (section 11); private lab placement, standalone-ESXi support check, media/licence, combined resource budget; provision `mmv2-esxi`
-   and `mmv2-target` at small-fixture scale; verify nesting, storage, networking.
+1. Prior-art review (section 11); private lab placement, standalone-ESXi support check, media/licence, combined resource budget; provision the lab ESXi
+   and the target VM at small-fixture scale; verify nesting, storage, networking.
 2. Component measurements, stock v0.8.4 install, short stock NFC reference; L3 capacity checks, fixture restore and
    integrity checks, small-fixture baseline; matrix A-E at bounded session counts.
 3. C-INST, overhead verified against unmodified stock.
@@ -539,13 +539,13 @@ matrix B. Each run records the effective `inflight` and `request_bytes` and the 
 
 | Component | Domain / dependants | What breaks | Acceptable |
 |---|---|---|---|
-| dora host | every lab VM and shared work | whole experiment | scoped limitation; never cause host failure or exhaustion |
-| br-svc / host network | MM, source, target paths | control and copy paths | fail safely, invalidate the run, no silent other route |
-| mmv2-esxi (source) | all fixtures | reads and snapshots fail | lab-only; no effect on the demo ESXi |
+| lab host | every lab VM and shared work | whole experiment | scoped limitation; never cause host failure or exhaustion |
+| lab host network | MM, source, target paths | control and copy paths | fail safely, invalidate the run, no silent other route |
+| lab ESXi (source) | all fixtures | reads and snapshots fail | lab-only; no effect on the demo ESXi |
 | ESXi NFC service | readers on that host | session refusal (14009 / error 1) | only with C-HOST; no uncontrolled retries |
-| mmv2-mm daemon + SQLite | dispatch, admission state | no new commands | restart test; charges never freed only on lost contact |
+| MM daemon + SQLite | dispatch, admission state | no new commands | restart test; charges never freed only on lost contact |
 | vCenter API (host identity task) | new disk copies of that source | no new copy starts after 3 minutes; running copies continue | yes: fail closed, no login retries on a refused login |
-| mmv2-target | all destinations and workers | lab migrations stop | lab failure domain, not an HA claim |
+| target VM | all destinations and workers | lab migrations stop | lab failure domain, not an HA claim |
 | Target control plane unavailable during cancel or reset | Members owing cleanup and restore on that target | Source restart can remain blocked indefinitely | Accept the visible outage to prevent two running copies |
 | target memory read (#228) | creations on one target | denied, incomplete or stale reads leave entries waiting | retry on the next pass or explicitly disable the memory check |
 | creation admission database operations | whole admission pass | Required database operations failing abort or roll back admission. Advisory read failures suppress affected projections. First-copy resolution errors retain the disk promise. Cached read errors also abort admission if a required candidate lookup encounters them. | release acquired slots and owners and rebuild budgets on retry |
@@ -553,7 +553,7 @@ matrix B. Each run records the effective `inflight` and `request_bytes` and the 
 | one disk reader | its disk, siblings via cancel | partial copy | VM finalization blocked until cleanup confirmed |
 | range copier of one disk (C-PIPE) | that disk copy; siblings via cancel | the copy fails, the old change ID stays | yes: the cursor never covers unwritten or unflushed data |
 | target flush (`fsync`) | the change ID of that disk | a flush that does not reach the device could publish a cursor over lost data | only after the lab acceptance check of the flush |
-| mmv2-build | builds | no rebuild | runs never depend on it |
+| build VM | builds | no rebuild | runs never depend on it |
 | probe / witness | evidence | downtime proof incomplete | run may finish, but fails the evidence gate |
 
 After a failure in the final import, the target is not booted until recovery is explicit; source and target are never
