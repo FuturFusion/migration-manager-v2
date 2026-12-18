@@ -1,5 +1,19 @@
 # Migration Manager
 
+## MMv2 2.0.0
+
+MMv2 migrates VMware VMs to Incus. It is based on Migration Manager v0.8.5 and adds:
+
+- a built-in disk library (OpenVDDK), so that the VMware VDDK is optional;
+- parallel disk copies with several NFC sessions per disk, fitted to the NFC limits of each ESXi host;
+- admission and scheduling limits per ESXi host and per target;
+- Windows and Linux guest fix-ups at the first boot;
+- robustness fixes for long and interrupted migrations;
+- the schema updates 21 to 30, with an identity check of the MMv2 schema history;
+- a release build (scripts/release) and an install kit.
+
+docs/mmv2/ describes the design, the installation, the release build and the HypervisorOS build.
+
 Migration Manager is a modern instance migration tool.
 It currently supports migrating virtual machines from VMware (with vCenter or ESXi) over to [Incus](https://linuxcontainers.org/incus/).
 
